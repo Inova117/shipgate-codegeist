@@ -23,12 +23,15 @@ const resolver = new Resolver();
 
 resolver.define('evaluateIssue', async ({ payload, context }) => {
   const issueKey = payload?.issueKey || context?.extension?.issue?.key;
-  return evaluateIssueEndToEnd(issueKey);
+  return evaluateIssueEndToEnd(issueKey, { siteUrl: context?.siteUrl || '' });
 });
 
 resolver.define('scanProject', async ({ payload, context }) => {
   const projectKey = payload?.projectKey || context?.extension?.project?.key;
-  return scanProjectReleaseEndToEnd(projectKey, { maxIssues: payload?.maxIssues || 15 });
+  return scanProjectReleaseEndToEnd(projectKey, {
+    maxIssues: payload?.maxIssues || 15,
+    siteUrl: context?.siteUrl || '',
+  });
 });
 
 resolver.define('publishBrief', async ({ payload, context }) => {

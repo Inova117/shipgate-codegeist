@@ -22,13 +22,46 @@ async function safeJson(res) {
   }
 }
 
+let cachedSiteBaseUrl = '';
+
 /**
- * Extracts site base URL (e.g. https://117mgd.atlassian.net) from any Jira/Confluence `self` URL.
+ * Resolves the real customer Atlassian site base URL (e.g. https://117mgd.atlassian.net)
+ * via /rest/api/3/serverInfo (because issue.self inside Forge points to api.atlassian.com/ex/jira/...).
+ */
+export async function fetchSiteBaseUrl({ useAppAuth = false, fallbackUrl = '' } = {}) {
+  if (fallbackUrl && /^https:\/\/[^/]+\.atlassian\.net/i.test(fallbackUrl)) {
+    return fallbackUrl.replace(/\/$/, '');
+  }
+  if (cachedSiteBaseUrl) return cachedSiteBaseUrl;
+
+  const client = getClient(useAppAuth);
+  try {
+    const res = await client.requestJira(route`/rest/api/3/serverInfo`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const info = await safeJson(res);
+      if (info?.baseUrl && /^https:\/\//i.test(info.baseUrl)) {
+        cachedSiteBaseUrl = info.baseUrl.replace(/\/$/, '');
+        return cachedSiteBaseUrl;
+      }
+    }
+  } catch (err) {
+    console.warn(`serverInfo lookup failed: ${err.message}`);
+  }
+  return '';
+}
+
+/**
+ * Extracts site base URL only when it is a real customer *.atlassian.net host.
  */
 export function extractSiteBaseUrl(selfUrl = '') {
   try {
     const u = new URL(selfUrl);
-    return `${u.protocol}//${u.host}`;
+    if (u.host.endsWith('.atlassian.net')) {
+      return `${u.protocol}//${u.host}`;
+    }
+    return '';
   } catch {
     return '';
   }
@@ -205,7 +238,7 @@ export async function fetchRelatedBugs(issue, { useAppAuth = false } = {}) {
  * Excludes ShipGate's own Readiness Briefs directly inside the CQL query so publishing
  * briefs can NEVER evict real ADRs or postmortems from the result window.
  */
-export async function searchConfluencePages(keywords = [], { useAppAuth = false } = {}) {
+export async function searchConfluencePages(keywords = [], { useAppAuth = false, siteUrl = '' } = {}) {
   const cleanTerms = keywords
     .map((k) => String(k || '').replace(/[^a-zA-Z0-9_-]/g, '').trim())
     .filter((k) => k.length >= 3)
@@ -230,13 +263,19 @@ export async function searchConfluencePages(keywords = [], { useAppAuth = false 
 
     const data = await safeJson(res);
     const results = Array.isArray(data.results) ? data.results : [];
-    const baseUrl = data?._links?.base || '';
+    const rawBase = data?._links?.base || '';
+    const baseUrl =
+      rawBase && rawBase.includes('.atlassian.net')
+        ? rawBase.replace(/\/$/, '')
+        : siteUrl
+        ? `${siteUrl.replace(/\/$/, '')}/wiki`
+        : '';
 
     return results.map((page) => ({
       id: String(page.id),
       title: page.title || 'Untitled Page',
       spaceKey: page.space?.key || '',
-      url: page._links?.webui ? `${baseUrl}${page._links.webui}` : '',
+      url: page._links?.webui && baseUrl ? `${baseUrl}${page._links.webui}` : '',
       updatedAt: page.version?.when || null,
       bodyHtml: page.body?.storage?.value || '',
       matchSource: 'Confluence CQL',

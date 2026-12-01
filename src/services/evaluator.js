@@ -16,12 +16,12 @@ import {
   createJiraBlockLink,
   createJiraIssue,
   createJiraRemoteLink,
-  extractSiteBaseUrl,
   fetchConfluencePageById,
   fetchCurrentUser,
   fetchJiraIssue,
   fetchLinkedConfluencePages,
   fetchRelatedBugs,
+  fetchSiteBaseUrl,
   listConfluenceSpaces,
   postJiraComment,
   queryTeamworkGraphContext,
@@ -65,20 +65,22 @@ function mergeConfluencePages(directPages = [], cqlPages = []) {
  */
 export async function evaluateIssueEndToEnd(
   issueKey,
-  { useAppAuth = false, preloadedIssue = null } = {}
+  { useAppAuth = false, preloadedIssue = null, siteUrl: siteUrlHint = '' } = {}
 ) {
   const cleanKey = String(issueKey || preloadedIssue?.key || '').trim().toUpperCase();
   if (!cleanKey) {
     throw new Error('Missing required issueKey');
   }
 
-  const issue = preloadedIssue || (await fetchJiraIssue(cleanKey, { useAppAuth }));
-  const siteUrl = extractSiteBaseUrl(issue?.self || '');
+  const [issue, siteUrl] = await Promise.all([
+    preloadedIssue ? Promise.resolve(preloadedIssue) : fetchJiraIssue(cleanKey, { useAppAuth }),
+    fetchSiteBaseUrl({ useAppAuth, fallbackUrl: siteUrlHint }),
+  ]);
   const keywords = extractIssueKeywords(issue);
 
   const [directPages, cqlPages, relatedBugs, latestDecision, previousSnapshot] = await Promise.all([
     fetchLinkedConfluencePages(cleanKey, { useAppAuth, siteUrl }),
-    searchConfluencePages(keywords, { useAppAuth }),
+    searchConfluencePages(keywords, { useAppAuth, siteUrl }),
     fetchRelatedBugs(issue, { useAppAuth }),
     getLatestDecision(cleanKey),
     getSnapshot(cleanKey),
@@ -130,7 +132,7 @@ async function mapWithConcurrency(items, concurrency, fn) {
  * Scans active (non-Done) issues in a Jira project using the EXACT SAME evaluation
  * pipeline as the Issue Panel so Control Tower and Panel scores always match 100%.
  */
-export async function scanProjectReleaseEndToEnd(projectKey, { maxIssues = 15 } = {}) {
+export async function scanProjectReleaseEndToEnd(projectKey, { maxIssues = 15, siteUrl = '' } = {}) {
   const cleanProject = String(projectKey || '').trim().toUpperCase();
   if (!cleanProject) {
     throw new Error('Missing required projectKey');
@@ -139,14 +141,15 @@ export async function scanProjectReleaseEndToEnd(projectKey, { maxIssues = 15 } 
   const limit = Math.min(25, Math.max(1, Number(maxIssues) || 15));
   const jql = `project = "${cleanProject}" AND statusCategory != Done ORDER BY updated DESC`;
 
-  const [issues, recentDecisions, seedRecord] = await Promise.all([
+  const [issues, recentDecisions, seedRecord, resolvedSiteUrl] = await Promise.all([
     searchJiraIssues(jql, { maxResults: limit }),
     listRecentDecisions(cleanProject, 50),
     getSeedRecord(cleanProject),
+    fetchSiteBaseUrl({ useAppAuth: false, fallbackUrl: siteUrl }),
   ]);
 
   const results = await mapWithConcurrency(issues, 4, async (issue) =>
-    evaluateIssueEndToEnd(issue.key, { preloadedIssue: issue })
+    evaluateIssueEndToEnd(issue.key, { preloadedIssue: issue, siteUrl: resolvedSiteUrl })
   );
 
   const counts = { SHIP: 0, CAUTION: 0, BLOCK: 0 };
@@ -439,8 +442,7 @@ export async function seedDemoWorkspaceEndToEnd(projectKey) {
 
   await createJiraBlockLink(blocker.key, primary.key);
 
-  const primaryIssue = await fetchJiraIssue(primary.key);
-  const siteUrl = extractSiteBaseUrl(primaryIssue?.self || '');
+  const siteUrl = await fetchSiteBaseUrl({ useAppAuth: false });
 
   const createdPages = [];
   if (spaces.length > 0) {
