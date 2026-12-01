@@ -45,9 +45,10 @@ Software teams — and increasingly **external AI coding agents (Claude Code, Cu
 
 > **Important:** ShipGate integrates across **Jira AND Confluence**. When installing via the Forge installation link or CLI, install onto **both Jira and Confluence** on your test site so ADR/Postmortem scanning and Confluence Brief publishing work end-to-end.
 
-### Option A — Via Shareable Forge Installation Link (Production)
-1. Open the ShipGate Installation Link provided in the Devpost submission.
-2. Select your test Atlassian site and install onto **Jira** and **Confluence**.
+### Option A — Via Shareable Forge Installation Link (Production `v2.3.0`, Jira + Confluence)
+1. Open the official **[ShipGate Production Installation Link](https://developer.atlassian.com/console/install/c9ad6f37-150b-433a-8c9b-a30d0b78191c?signature=AYABeAcHkqe8nPJJlWBn3BP5toUAAAADAAdhd3Mta21zAEthcm46YXdzOmttczp1cy13ZXN0LTI6NzA5NTg3ODM1MjQzOmtleS83MDVlZDY3MC1mNTdjLTQxYjUtOWY5Yi1lM2YyZGNjMTQ2ZTcAuAECAQB4CxqLTo9l4lqXuFjNim1xJM%2Bp%2F3TVP9xHS2BrU5DRRucB9tY49y8qakxHx0t8vxjAhQAAAH4wfAYJKoZIhvcNAQcGoG8wbQIBADBoBgkqhkiG9w0BBwEwHgYJYIZIAWUDBAEuMBEEDO2VNQEAo2fq6CDJaQIBEIA7XaUqX6%2Bgkcc3QkhDNHewPWE32gt7U2HImzL0r07cFcF%2FB0q1kIz2vwtNXWATJRp4uxgOGssbeD3yyl0AB2F3cy1rbXMAS2Fybjphd3M6a21zOmV1LXdlc3QtMTo3MDk1ODc4MzUyNDM6a2V5LzQ2MzBjZTZiLTAwYzMtNGRlMi04NzdiLTYyN2UyMDYwZTVjYwC4AQICAHi9bVMAkme4qVQX1fQHo6ePw3H40A7cGfz7yrmSfBWMXgHu8MWS%2B4hmvNhungUwKq7NAAAAfjB8BgkqhkiG9w0BBwagbzBtAgEAMGgGCSqGSIb3DQEHATAeBglghkgBZQMEAS4wEQQM3YWlyqxSOqfHfoKAAgEQgDvfs%2FN4IuzC8EeEW9%2BlrYZY0Cch8vWjNWaoDa3s2LLBkD9%2FSgzxCsbAk14C9tIsj2ApsbvMPjN%2BV5EO9gAHYXdzLWttcwBLYXJuOmF3czprbXM6dXMtZWFzdC0xOjcwOTU4NzgzNTI0MzprZXkvNmMxMjBiYTAtNGNkNS00OTg1LWI4MmUtNDBhMDQ5NTJjYzU3ALgBAgIAeDYASx0XCjkny4iLV6vz%2BKtEGSGT6kdt0QRpkn6D%2FlVEASlOj0CfQxxYVFFyw%2BwGQ74AAAB%2BMHwGCSqGSIb3DQEHBqBvMG0CAQAwaAYJKoZIhvcNAQcBMB4GCWCGSAFlAwQBLjARBAx1GNhH0oFGUcjHeI8CARCAO1zUyi83i7mh0%2BxKKCeYfz1ZppxNPV4jUuxYXQu2d2o3EvMigGkmKuIjd5x2a%2F11B7fH2QJ1VsB%2B4Xh4AgAAAAAMAAAQAAAAAAAAAAAAAAAAAHlBsvb2%2BHkUQMPOXe%2FWYBP%2F%2F%2F%2F%2FAAAAAQAAAAAAAAAAAAAAAQAAADKXlqadKKB1z9FUDf2JInTD3c%2Fi1TWY2keAEsbDiOoDCjLvsqC%2B%2Bxzf2bLRcw5xJtiJQUX9ATForucFndIUj8L2Kmw%3D&product=jira&product=confluence)**.
+2. Select your Atlassian Cloud test site and click **Install** (installs onto both **Jira** and **Confluence** automatically).
+3. Repository & open-source MCP Skill: [github.com/Inova117/shipgate-codegeist](https://github.com/Inova117/shipgate-codegeist) · Privacy Policy: [PRIVACY.md](https://github.com/Inova117/shipgate-codegeist/blob/main/PRIVACY.md) · External Agent Skill: [SKILL.md](https://github.com/Inova117/shipgate-codegeist/blob/main/SKILL.md).
 
 ### Option B — Via Forge CLI (From Source)
 ```bash
