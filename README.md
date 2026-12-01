@@ -2,7 +2,7 @@
 
 **Codegeist 2026 Submission · Category: Apps for Software Teams**  
 **Bonus Targets:** Best Agents (`rovo:agent` + reusable `rovo:skill` & `action`) · Best App with Atlassian MCP (`rovo:mcp` + open-source `SKILL.md`) · Best Teamwork Graph Integration (`requestTeamworkGraph`)  
-**Architecture:** 100% **Runs on Atlassian** (Forge `nodejs24.x`, zero external egress, `@forge/react` native UI Kit, `@forge/kvs` immutable audit storage)
+**Architecture:** 100% **Runs on Atlassian** (Forge `nodejs24.x`, zero external egress, `@forge/react` native UI Kit, `@forge/kvs` append-only audit storage)
 
 ---
 
@@ -17,7 +17,7 @@ Software teams — and increasingly **external AI coding agents (Claude Code, Cu
 - Negated or missing QA/review sign-offs (`"not approved yet"` vs genuine `"LGTM / QA passed"`)
 - Stale risk waivers that were approved *before* a new blocker appeared
 
-**ShipGate** turns connected Jira, Confluence, and Teamwork Graph context into a **deterministic 0–100 Readiness Score**, **SHIP / CAUTION / BLOCK verdict**, **cryptographic State Fingerprint**, and **human-in-the-loop Governance Gate** accessible inside Jira, Confluence, Rovo Chat, and external coding agents via Atlassian MCP (`rovo:mcp`).
+**ShipGate** turns connected Jira, Confluence, and Teamwork Graph context into a **deterministic 0–100 Readiness Score**, **SHIP / CAUTION / BLOCK verdict**, **deterministic State Fingerprint**, and **human-in-the-loop Governance Gate** accessible inside Jira, Confluence, Rovo Chat, and external coding agents via Atlassian MCP (`rovo:mcp`).
 
 ---
 
@@ -26,7 +26,7 @@ Software teams — and increasingly **external AI coding agents (Claude Code, Cu
 | Forge Module | Key | Purpose |
 |---|---|---|
 | `jira:issuePanel` | `shipgate-issue-panel` | Live 5-gate readiness audit panel inside every Jira issue with clickable evidence & provenance links, verdict drift alerts, canonical Confluence Brief updater, and permission-checked Decision/Waiver modal |
-| `jira:projectPage` | `shipgate-project-dashboard` | **ShipGate Control Tower** — scans active (`statusCategory != Done`) Jira issues using the exact same shared 5-gate engine, BarChart distribution, Immutable Decision Ledger, Teamwork Graph/MCP telemetry, and **Idempotent One-Click Judge Seeder** |
+| `jira:projectPage` | `shipgate-project-dashboard` | **ShipGate Control Tower** — scans active (`statusCategory != Done`) Jira issues using the exact same shared 5-gate engine, BarChart distribution, Append-Only Decision Ledger, Owner Work Graph/MCP telemetry, and **Idempotent One-Click Judge Seeder** |
 | `rovo:agent` | `shipgate-guardian` | **ShipGate Guardian** — conversational Rovo Agent backed by 4 live Forge Actions and reusable Skill |
 | `rovo:skill` | `shipgate-readiness` | Reusable Rovo Skill ([skills/shipgate-readiness/SKILL.md](skills/shipgate-readiness/SKILL.md)) callable by any Rovo Agent |
 | `rovo:mcp` | `shipgate-mcp` | **ShipGate Context MCP** — exposes all 4 governance-enforced tools over Atlassian's native MCP server, paired with open-source [SKILL.md](SKILL.md) for external coding agents |
@@ -69,5 +69,5 @@ forge install --non-interactive --site <your-site>.atlassian.net --product confl
 3. Click the blocked issue key directly from the Control Tower table → open **View app actions → ShipGate Readiness**:
    - Inspect all 5 gates, clickable blocker & Confluence ADR links with provenance badges (`Jira Remote Link`, `Issue Key Mention`, `Confluence CQL`), and live **Teamwork Graph** edges.
    - Open **Actions → Publish / Update Confluence Brief** to create (and on second click, version-update!) the canonical Confluence Readiness Brief.
-   - Click **Record Decision** → record a `WAIVE` with rationale → see the state fingerprint binding and Immutable Decision Ledger entry in the Control Tower.
+   - Click **Record Decision** → record a `WAIVE` with rationale → see the state fingerprint binding and Append-Only Decision Ledger entry in the Control Tower.
 4. Open **Rovo Chat** → select **ShipGate Guardian** → ask *"Audit release readiness for KAN-2"* or connect an MCP client (Claude Code / Cursor) with [SKILL.md](SKILL.md).

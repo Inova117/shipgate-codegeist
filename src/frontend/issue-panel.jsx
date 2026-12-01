@@ -326,8 +326,8 @@ const App = () => {
               <Tag
                 text={
                   report.contextSummary.teamworkGraphConnected
-                    ? `Teamwork Graph: ${report.contextSummary.teamworkGraphNodes} org · ${report.contextSummary.teamworkGraphIssueEdges} issue edges`
-                    : 'Teamwork Graph: Fallback'
+                    ? `Owner Work Graph: ${report.contextSummary.teamworkGraphNodes} assigned edges`
+                    : 'Owner Work Graph: Not queried'
                 }
                 color={report.contextSummary.teamworkGraphConnected ? 'teal' : 'grey'}
               />
@@ -380,7 +380,7 @@ const App = () => {
               <ModalBody>
                 <Stack space="space.150">
                   <Text>
-                    Decisions require project approver permissions (for APPROVE/WAIVE) and are cryptographically bound to state fingerprint{' '}
+                    Decisions require project administrator permissions (for APPROVE/WAIVE) and are deterministically bound to state fingerprint{' '}
                     <Strong>{report?.stateFingerprint}</Strong>. If blockers or ADR risks change later, waivers automatically expire.
                   </Text>
                   <Box>

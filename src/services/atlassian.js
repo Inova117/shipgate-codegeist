@@ -482,23 +482,19 @@ export async function checkProjectApproverPermission(projectKey) {
     const res = await api
       .asUser()
       .requestJira(
-        route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=ADMINISTER_PROJECTS,RESOLVE_ISSUES`,
+        route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=ADMINISTER_PROJECTS`,
         { headers: { Accept: 'application/json' } }
       );
     if (!res.ok) return { allowed: false, reason: `Permission check returned HTTP ${res.status}` };
     const data = await safeJson(res);
     const perms = data?.permissions || {};
     const isAdmin = Boolean(perms.ADMINISTER_PROJECTS?.havePermission);
-    const canResolve = Boolean(perms.RESOLVE_ISSUES?.havePermission);
     return {
-      allowed: isAdmin || canResolve,
+      allowed: isAdmin,
       isAdmin,
-      canResolve,
       reason: isAdmin
         ? 'Project Administrator'
-        : canResolve
-        ? 'Issue Resolver / Release Approver'
-        : 'User lacks ADMINISTER_PROJECTS or RESOLVE_ISSUES permission',
+        : 'User lacks ADMINISTER_PROJECTS permission in this project',
     };
   } catch (err) {
     return { allowed: false, reason: `Permission check failed: ${err.message}` };
@@ -506,22 +502,19 @@ export async function checkProjectApproverPermission(projectKey) {
 }
 
 /**
- * Queries Atlassian Teamwork Graph API for:
- * 1) Current user's assigned Jira work graph edges (`atlassianUserAssignedJiraWorkItems`)
- * 2) Issue-specific graph context (assignee's connected work items + cross-referenced remote/graph edges)
+ * Queries Atlassian Teamwork Graph API for the issue assignee's assigned Jira work graph
+ * (`atlassianUserAssignedJiraWorkItems`) as supplementary owner workload telemetry.
  */
 export async function queryTeamworkGraphContext({
   useAppAuth = false,
   issue = null,
-  remoteLinksCount = 0,
 } = {}) {
   if (useAppAuth) {
     return {
       connected: false,
       nodeCount: 0,
-      issueEdgeCount: remoteLinksCount,
       source: 'trigger-no-user-context',
-      diagnostic: 'Background trigger runs asApp(); Teamwork Graph requires interactive user context.',
+      diagnostic: 'Background trigger runs asApp(); Owner Work Graph requires interactive user context.',
       nodes: [],
     };
   }
@@ -531,7 +524,6 @@ export async function queryTeamworkGraphContext({
     return {
       connected: false,
       nodeCount: 0,
-      issueEdgeCount: remoteLinksCount,
       source: 'sdk-unavailable',
       diagnostic: 'requestTeamworkGraph not available in current runtime.',
       nodes: [],
@@ -545,9 +537,8 @@ export async function queryTeamworkGraphContext({
     return {
       connected: false,
       nodeCount: 0,
-      issueEdgeCount: remoteLinksCount,
       source: 'missing-account-id',
-      diagnostic: 'Could not resolve Atlassian accountId for Teamwork Graph lookup.',
+      diagnostic: 'Could not resolve Atlassian accountId for Owner Work Graph lookup.',
       nodes: [],
     };
   }
@@ -588,21 +579,29 @@ export async function queryTeamworkGraphContext({
 
       const errors = Array.isArray(json?.errors) ? json.errors : [];
       const edges = json?.data?.atlassianUserAssignedJiraWorkItems?.edges || [];
-      const issueLinksCount = (issue?.fields?.issuelinks || []).length + remoteLinksCount;
 
-      if (edges.length > 0 || errors.length === 0) {
+      if (edges.length > 0) {
         const ownerLabel = issue?.fields?.assignee?.displayName || 'current user';
         return {
           connected: true,
           nodeCount: edges.length,
-          issueEdgeCount: issueLinksCount,
           source: 'requestTeamworkGraph',
-          diagnostic: `Connected via Atlassian Teamwork Graph (${edges.length} work edge(s) for ${ownerLabel}; ${issueLinksCount} issue link/doc edge(s))`,
+          diagnostic: `Owner work graph live via Atlassian Teamwork Graph (${edges.length} assigned work edge(s) for ${ownerLabel})`,
           nodes: edges.map((e, idx) => ({
             key: e?.cursor || `twg-${idx + 1}`,
             title: e?.node?.__typename || 'JiraWorkItem',
             type: e?.node?.__typename || 'atlassian:work-item',
           })),
+        };
+      }
+
+      if (errors.length === 0) {
+        return {
+          connected: false,
+          nodeCount: 0,
+          source: 'requestTeamworkGraph',
+          diagnostic: 'Atlassian Teamwork Graph queried successfully (0 assigned work edges returned)',
+          nodes: [],
         };
       }
 
@@ -615,9 +614,8 @@ export async function queryTeamworkGraphContext({
   return {
     connected: false,
     nodeCount: 0,
-    issueEdgeCount: remoteLinksCount,
     source: 'teamwork-graph-fallback',
-    diagnostic: lastDiagnostic || 'Teamwork Graph unavailable',
+    diagnostic: lastDiagnostic || 'Owner work graph unavailable',
     nodes: [],
   };
 }

@@ -33,6 +33,7 @@ import {
 import {
   getCanonicalBriefPage,
   getLatestDecision,
+  getPendingProposal,
   getSeedRecord,
   getSnapshot,
   listRecentDecisions,
@@ -78,13 +79,15 @@ export async function evaluateIssueEndToEnd(
   ]);
   const keywords = extractIssueKeywords(issue);
 
-  const [directPages, cqlPages, relatedBugs, latestDecision, previousSnapshot] = await Promise.all([
-    fetchLinkedConfluencePages(cleanKey, { useAppAuth, siteUrl }),
-    searchConfluencePages(keywords, { useAppAuth, siteUrl }),
-    fetchRelatedBugs(issue, { useAppAuth }),
-    getLatestDecision(cleanKey),
-    getSnapshot(cleanKey),
-  ]);
+  const [directPages, cqlPages, relatedBugs, latestDecision, pendingProposal, previousSnapshot] =
+    await Promise.all([
+      fetchLinkedConfluencePages(cleanKey, { useAppAuth, siteUrl }),
+      searchConfluencePages(keywords, { useAppAuth, siteUrl }),
+      fetchRelatedBugs(issue, { useAppAuth }),
+      getLatestDecision(cleanKey),
+      getPendingProposal(cleanKey),
+      getSnapshot(cleanKey),
+    ]);
 
   const teamworkGraph = await queryTeamworkGraphContext({
     useAppAuth,
@@ -100,6 +103,7 @@ export async function evaluateIssueEndToEnd(
     relatedBugs,
     teamworkGraph,
     latestDecision,
+    pendingProposal,
     previousSnapshot,
     siteUrl,
   });

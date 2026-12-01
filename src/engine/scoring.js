@@ -24,11 +24,11 @@ const SEVERE_RISK_MARKERS = [
   { pattern: /\bSECURITY\s+REVIEW\s+PENDING\b/gi, label: 'SECURITY REVIEW PENDING', severe: true },
   { pattern: /\bOPEN\s+QUESTION\b/gi, label: 'OPEN QUESTION', severe: true },
   { pattern: /\bDECISION\s+NEEDED\b/gi, label: 'DECISION NEEDED', severe: true },
-  { pattern: /\bUNRESOLVED\b/gi, label: 'UNRESOLVED', severe: true },
 ];
 
 const GENERAL_RISK_MARKERS = [
   ...SEVERE_RISK_MARKERS,
+  { pattern: /\bUNRESOLVED\b/gi, label: 'UNRESOLVED', severe: false },
   { pattern: /\bBLOCKED\b/gi, label: 'BLOCKED', severe: false },
   { pattern: /\bTBD\b/gi, label: 'TBD', severe: false },
   { pattern: /\bTODO\b/gi, label: 'TODO', severe: false },
@@ -419,16 +419,19 @@ function evaluateAdrGate(analyzedPages) {
     };
   }
 
-  const pagesWithOpenRisks = specPages.filter((p) => p.unresolvedCount > 0);
+  // Only penalize open risks on ADR/spec pages or directly linked pages (prevents noisy CQL wiki docs from failing releases)
+  const riskEligiblePages = specPages.filter((p) => p.kind === 'adr' || p.isDirectMatch);
+  const pagesWithOpenRisks = riskEligiblePages.filter((p) => p.unresolvedCount > 0);
   const severePages = pagesWithOpenRisks.filter((p) => p.hasSevereMarker);
   const nonSevereRiskPages = pagesWithOpenRisks.filter((p) => !p.hasSevereMarker);
-  const stalePages = specPages.filter((p) => p.isStale);
+  const stalePages = riskEligiblePages.filter((p) => p.isStale);
 
   let score = maxPoints;
   // Severe markers (SECURITY REVIEW PENDING, OPEN QUESTION, DECISION NEEDED) heavily penalize (25 -> 5)
   score -= severePages.length * 20;
   score -= nonSevereRiskPages.length * 8;
-  score -= stalePages.length * 4;
+  // Cap stale-doc penalty at -8 so legacy wiki pages never dominate readiness
+  score -= Math.min(8, stalePages.length * 4);
   score = Math.max(0, score);
 
   let status = 'PASS';
@@ -582,71 +585,84 @@ function evaluateOwnershipGate(issue) {
 }
 
 /**
- * Evaluates Gate 5: Teamwork Graph & Governance Decision Ledger (weight: 15 points).
+ * Evaluates Gate 5: Governance Decision Ledger & Owner Work Graph (weight: 15 points).
  * Enforces:
+ * - Score parity between interactive Issue Panel and background Jira Trigger (TWG telemetry
+ *   is surfaced without altering numeric score, preventing false trigger-vs-panel drift).
  * - State-fingerprint binding: WAIVE/APPROVE becomes STALE if risk posture changed.
- * - Human-in-the-loop governance: PROPOSED_* decisions from external MCP agents
- *   cannot bypass a BLOCK until confirmed by a human approver in Jira.
+ * - Human-in-the-loop governance: PROPOSED_* proposals from external MCP agents live in a
+ *   separate slot and can NEVER overwrite or bypass a confirmed human BLOCK.
  */
-function evaluateGraphAndDecisionGate(teamworkGraph, latestDecision, currentFingerprint) {
+function evaluateGraphAndDecisionGate(
+  teamworkGraph,
+  latestDecision,
+  currentFingerprint,
+  pendingProposalInput = null
+) {
   const maxPoints = 15;
-  let score = 10;
+  let score = 11;
 
-  const twgConnected = Boolean(teamworkGraph?.connected);
-  const twgIssueEdges = Number(teamworkGraph?.issueEdgeCount || 0);
   const twgNodeCount = Number(teamworkGraph?.nodeCount || 0);
-
-  if (twgConnected) {
-    score += twgIssueEdges > 0 ? 3 : 2;
-  }
+  const twgConnected = Boolean(teamworkGraph?.connected) && twgNodeCount > 0;
 
   let decisionNote = 'No formal ship decision recorded yet';
   let status = 'PASS';
   let forceBlock = false;
   let waiverActive = false;
   let decisionStale = false;
-  let pendingProposal = null;
+  let pendingProposal = pendingProposalInput || null;
 
-  if (latestDecision) {
-    const dec = String(latestDecision.decision || '').toUpperCase();
-    const isProposed = dec.startsWith('PROPOSED_');
+  // Backwards-compatible handling if a caller passes a PROPOSED_* entry directly as latestDecision
+  let confirmedDecision = latestDecision || null;
+  if (confirmedDecision && String(confirmedDecision.decision || '').toUpperCase().startsWith('PROPOSED_')) {
+    if (!pendingProposal) pendingProposal = confirmedDecision;
+    confirmedDecision = null;
+  }
+
+  if (confirmedDecision) {
+    const dec = String(confirmedDecision.decision || '').toUpperCase();
     const matchesFingerprint =
-      !latestDecision.stateFingerprint || latestDecision.stateFingerprint === currentFingerprint;
+      !confirmedDecision.stateFingerprint || confirmedDecision.stateFingerprint === currentFingerprint;
 
-    if (isProposed) {
-      pendingProposal = latestDecision;
-      status = 'WARN';
-      decisionNote = `Pending human confirmation: ${dec} proposed via ${latestDecision.source || 'MCP'} by ${latestDecision.actor || 'agent'} ("${latestDecision.rationale}")`;
-    } else if (dec === 'BLOCK') {
+    if (dec === 'BLOCK') {
       score = 0;
       forceBlock = true;
       status = 'FAIL';
-      decisionNote = `Explicitly BLOCKED by ${latestDecision.actor || 'team'}: ${latestDecision.rationale}`;
+      decisionNote = `Explicitly BLOCKED by ${confirmedDecision.actor || 'team'}: ${confirmedDecision.rationale}`;
     } else if (!matchesFingerprint && (dec === 'APPROVE' || dec === 'WAIVE')) {
       decisionStale = true;
       status = 'WARN';
       score = Math.max(0, score - 2);
-      decisionNote = `STALE ${dec} invalidated (risks changed since ${latestDecision.recordedAt || 'prior review'}; re-approval required)`;
+      decisionNote = `STALE ${dec} invalidated (risks changed since ${confirmedDecision.recordedAt || 'prior review'}; re-approval required)`;
     } else if (dec === 'APPROVE') {
       score = maxPoints;
-      decisionNote = `Confirmed APPROVE by ${latestDecision.actor || 'team'} (${latestDecision.rationale})`;
+      decisionNote = `Confirmed APPROVE by ${confirmedDecision.actor || 'team'} (${confirmedDecision.rationale})`;
     } else if (dec === 'WAIVE') {
       score = Math.min(maxPoints, score + 2);
       waiverActive = true;
       status = 'WARN';
-      decisionNote = `Confirmed WAIVE (bound to ${currentFingerprint}) by ${latestDecision.actor || 'team'}: ${latestDecision.rationale}`;
+      decisionNote = `Confirmed WAIVE (bound to ${currentFingerprint}) by ${confirmedDecision.actor || 'team'}: ${confirmedDecision.rationale}`;
     }
-  } else if (!twgConnected) {
-    status = 'WARN';
+  }
+
+  if (pendingProposal) {
+    const propDec = String(pendingProposal.decision || 'PROPOSED_ACTION').toUpperCase();
+    const proposalNote = `Pending human confirmation: ${propDec} proposed via ${pendingProposal.source || 'MCP'} by ${pendingProposal.actor || 'agent'} ("${pendingProposal.rationale}")`;
+    if (forceBlock) {
+      decisionNote = `${decisionNote} | ${proposalNote} (cannot override active human BLOCK)`;
+    } else {
+      status = 'WARN';
+      decisionNote = confirmedDecision ? `${decisionNote} | ${proposalNote}` : proposalNote;
+    }
   }
 
   const twgText = twgConnected
-    ? `Teamwork Graph live (${twgNodeCount} org node(s), ${twgIssueEdges} issue-linked)`
-    : `Teamwork Graph fallback (${teamworkGraph?.diagnostic || 'no graph edges yet'})`;
+    ? `Owner work graph live (${twgNodeCount} assigned work edge(s))`
+    : `Owner work graph: ${teamworkGraph?.diagnostic || 'no edges queried'}`;
 
   return {
     id: 'graph_decision_ledger',
-    name: 'Teamwork Graph & Governance Ledger',
+    name: 'Governance Ledger & Owner Work Graph',
     maxPoints,
     score: Math.max(0, Math.min(maxPoints, score)),
     status,
@@ -659,12 +675,11 @@ function evaluateGraphAndDecisionGate(teamworkGraph, latestDecision, currentFing
       teamworkGraph: {
         connected: twgConnected,
         nodeCount: twgNodeCount,
-        issueEdgeCount: twgIssueEdges,
         source: teamworkGraph?.source || 'none',
         diagnostic: teamworkGraph?.diagnostic || '',
         nodes: (teamworkGraph?.nodes || []).slice(0, 8),
       },
-      latestDecision: latestDecision || null,
+      latestDecision: confirmedDecision || null,
       stateFingerprint: currentFingerprint,
       decisionStale,
       pendingProposal,
@@ -681,6 +696,7 @@ export function evaluateIssueContext({
   relatedBugs = [],
   teamworkGraph = {},
   latestDecision = null,
+  pendingProposal = null,
   previousSnapshot = null,
   siteUrl = '',
   nowMs = Date.now(),
@@ -702,7 +718,12 @@ export function evaluateIssueContext({
     openHighBugKeys: g3.details.openHighBugs.map((b) => b.key),
   });
 
-  const g5 = evaluateGraphAndDecisionGate(teamworkGraph, latestDecision, stateFingerprint);
+  const g5 = evaluateGraphAndDecisionGate(
+    teamworkGraph,
+    latestDecision,
+    stateFingerprint,
+    pendingProposal
+  );
 
   const gates = [g1, g2, g3, g4, g5];
   const score = gates.reduce((sum, g) => sum + g.score, 0);
@@ -847,7 +868,6 @@ export function evaluateIssueContext({
       openHighBugsCount: g3.details.openHighBugs.length,
       teamworkGraphConnected: g5.details.teamworkGraph.connected,
       teamworkGraphNodes: g5.details.teamworkGraph.nodeCount,
-      teamworkGraphIssueEdges: g5.details.teamworkGraph.issueEdgeCount,
     },
   };
 }

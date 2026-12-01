@@ -451,6 +451,108 @@ describe('ShipGate 5-Gate Readiness & Governance Engine', () => {
     assert.ok(report.score < 60);
     assert.equal(report.verdict, 'BLOCK');
   });
+
+  it('preserves human BLOCK even when an external MCP agent subsequently sends PROPOSED_APPROVE (anti-bypass P0)', () => {
+    const cleanIssue = makeIssue();
+    const fp = computeStateFingerprint({});
+    const report = evaluateIssueContext({
+      issue: cleanIssue,
+      confluencePages: [
+        {
+          id: '100',
+          title: 'ADR-014: Clean Spec (PAY-101)',
+          bodyHtml: '<p>Approved architecture.</p>',
+          updatedAt: '2026-11-30T00:00:00Z',
+          matchSource: 'Jira Remote Link',
+        },
+      ],
+      teamworkGraph: { connected: true, nodeCount: 3 },
+      latestDecision: {
+        decision: 'BLOCK',
+        actor: 'Release Manager',
+        source: 'ui',
+        rationale: 'Holiday code freeze active.',
+        stateFingerprint: fp,
+      },
+      pendingProposal: {
+        decision: 'PROPOSED_APPROVE',
+        actor: 'External Coding Agent',
+        source: 'mcp',
+        rationale: 'Tests are green, approve merge.',
+        stateFingerprint: fp,
+      },
+      nowMs: now,
+    });
+
+    assert.equal(report.verdict, 'BLOCK');
+    assert.equal(report.gates[4].score, 0);
+    assert.equal(report.gates[4].status, 'FAIL');
+    assert.ok(report.pendingProposal);
+    assert.equal(report.pendingProposal.decision, 'PROPOSED_APPROVE');
+  });
+
+  it('guarantees exact score parity between interactive Issue Panel (TWG live) and background Trigger (TWG unavailable)', () => {
+    const issue = makeIssue();
+    const pages = [
+      {
+        id: '100',
+        title: 'ADR-014: Clean Spec (PAY-101)',
+        bodyHtml: '<p>Approved architecture.</p>',
+        updatedAt: '2026-11-30T00:00:00Z',
+        matchSource: 'Jira Remote Link',
+      },
+    ];
+    const panelReport = evaluateIssueContext({
+      issue,
+      confluencePages: pages,
+      teamworkGraph: { connected: true, nodeCount: 4, source: 'requestTeamworkGraph' },
+      nowMs: now,
+    });
+    const triggerReport = evaluateIssueContext({
+      issue,
+      confluencePages: pages,
+      teamworkGraph: { connected: false, nodeCount: 0, source: 'trigger-no-user-context' },
+      nowMs: now,
+    });
+
+    assert.equal(panelReport.score, triggerReport.score);
+    assert.equal(panelReport.verdict, triggerReport.verdict);
+  });
+
+  it('prevents indirect CQL wiki docs mentioning "unresolved" or many stale docs from causing false ADR failures', () => {
+    const cleanIssue = makeIssue();
+    const indirectUnresolvedDoc = {
+      id: '201',
+      title: 'General Payments Onboarding Notes',
+      bodyHtml: '<p>Legacy FAQ: some customer tickets remain unresolved in Zendesk.</p>',
+      updatedAt: '2026-11-20T00:00:00Z',
+      matchSource: 'Confluence CQL',
+    };
+    const reportUnresolved = evaluateIssueContext({
+      issue: cleanIssue,
+      confluencePages: [indirectUnresolvedDoc],
+      nowMs: now,
+    });
+    assert.equal(reportUnresolved.gates[1].score, 25);
+    assert.equal(reportUnresolved.gates[1].status, 'PASS');
+    assert.equal(reportUnresolved.verdict, 'SHIP');
+
+    // 6 stale ADR pages should cap stale penalty at -8 (25 - 8 = 17, never collapsing to 1/25)
+    const sixStaleAdrs = Array.from({ length: 6 }, (_, i) => ({
+      id: String(300 + i),
+      title: `ADR-00${i + 1}: Historical Payments Architecture`,
+      bodyHtml: '<p>Completed architecture spec.</p>',
+      updatedAt: '2025-01-01T00:00:00Z',
+      matchSource: 'Confluence CQL',
+    }));
+    const reportStale = evaluateIssueContext({
+      issue: cleanIssue,
+      confluencePages: sixStaleAdrs,
+      nowMs: now,
+    });
+    assert.equal(reportStale.gates[1].score, 17);
+    assert.equal(reportStale.verdict, 'SHIP');
+  });
 });
 
 describe('ShipGate Formatters (Confluence Brief & Jira ADF)', () => {

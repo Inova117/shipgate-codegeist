@@ -14,7 +14,7 @@ Prevent external AI coding agents from opening PRs, merging release branches, or
 1. `evaluate-issue-readiness({ issueKey })` — Runs ShipGate's deterministic 5-gate audit (0–100 score + `SHIP` / `CAUTION` / `BLOCK` verdict) across Jira blockers, Confluence ADR/RFC risk markers (`OPEN QUESTION`, `DECISION NEEDED`, `SECURITY REVIEW PENDING`, `TODO`, `TBD`), Confluence postmortems, ownership/QA sign-off, and Atlassian Teamwork Graph.
 2. `scan-project-release({ projectKey, maxIssues? })` — Scans an entire Jira project release queue and returns readiness scores, verdict counts, and top cross-product blockers.
 3. `publish-readiness-brief({ issueKey, spaceKey? })` — Generates and publishes a formatted Confluence Release Readiness Brief page and links an audit comment back to Jira.
-4. `record-ship-decision({ issueKey, decision, rationale })` — Governance enforced: external agents may issue a fail-safe `BLOCK`, while `APPROVE` / `WAIVE` are saved as `PROPOSED_APPROVE` / `PROPOSED_WAIVE` requiring human approver confirmation in Jira (bound to the issue's cryptographic `stateFingerprint`).
+4. `record-ship-decision({ issueKey, decision, rationale })` — Governance enforced: external agents may issue a fail-safe `BLOCK`, while `APPROVE` / `WAIVE` are saved as `PROPOSED_APPROVE` / `PROPOSED_WAIVE` in a separate proposal slot (never overwriting a human `BLOCK`) requiring human approver confirmation in Jira (bound to the issue's deterministic `stateFingerprint`).
 
 ## Mandatory Pre-Ship Workflow
 1. Whenever a branch, PR, or commit references a Jira key (e.g. `KAN-2`), invoke `evaluate-issue-readiness({ issueKey: "KAN-2" })`.

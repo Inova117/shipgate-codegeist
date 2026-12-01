@@ -1,14 +1,17 @@
 /**
- * Forge Key-Value Storage (@forge/kvs) Layer (v3 — Bar Raiser Hardened)
+ * Forge Key-Value Storage (@forge/kvs) Layer (v3.1 — Bar Raiser Hardened)
  *
- * Uses per-entry immutable KVS keys for the Decision Ledger (no read-modify-write race,
- * no 40-item truncation), persists verdict transitions for real-time trigger drift,
- * tracks canonical Confluence Brief page IDs per issue, and stores idempotent seed markers.
+ * Uses per-entry append-only KVS keys for the Decision Ledger (no read-modify-write race,
+ * no 40-item truncation), separates human-confirmed decisions (`decision-latest:`) from
+ * external MCP proposals (`proposal-latest:`) so agents can never overwrite a human BLOCK,
+ * persists verdict transitions for real-time trigger drift, tracks canonical Confluence
+ * Brief page IDs per issue, and stores idempotent seed markers.
  */
 import { kvs, WhereConditions } from '@forge/kvs';
 
 const SNAPSHOT_PREFIX = 'snapshot:';
 const DECISION_LATEST_PREFIX = 'decision-latest:';
+const PROPOSAL_LATEST_PREFIX = 'proposal-latest:';
 const LEDGER_ENTRY_PREFIX = 'ledger-entry:';
 const BRIEF_PAGE_PREFIX = 'brief-page:';
 const SEED_RECORD_PREFIX = 'seed-record:';
@@ -49,9 +52,29 @@ export async function getLatestDecision(issueKey) {
   }
 }
 
+export async function getPendingProposal(issueKey) {
+  try {
+    return (await kvs.get(`${PROPOSAL_LATEST_PREFIX}${issueKey}`)) || null;
+  } catch (err) {
+    console.warn(`KVS getPendingProposal failed for ${issueKey}: ${err.message}`);
+    return null;
+  }
+}
+
+export async function clearPendingProposal(issueKey) {
+  try {
+    await kvs.delete(`${PROPOSAL_LATEST_PREFIX}${issueKey}`);
+  } catch (err) {
+    console.warn(`KVS clearPendingProposal failed for ${issueKey}: ${err.message}`);
+  }
+}
+
 /**
- * Appends an immutable audit entry under its own KVS key (zero overwrite/race)
- * and updates the fast latest-decision pointer for the issue.
+ * Appends an audit entry under its own KVS key (append-only, zero overwrite/race).
+ * - External MCP proposals (`PROPOSED_*`) are stored ONLY in `proposal-latest:` so they
+ *   can never overwrite or clear a confirmed human `BLOCK` in `decision-latest:`.
+ * - Confirmed human decisions (`APPROVE`, `WAIVE`, `BLOCK`) update `decision-latest:` and
+ *   automatically clear any superseded pending proposal.
  */
 export async function saveDecision({
   issueKey,
@@ -64,11 +87,12 @@ export async function saveDecision({
 }) {
   const ts = Date.now();
   const cleanProject = String(projectKey || issueKey.split('-')[0] || '').toUpperCase();
+  const cleanDecision = String(decision).toUpperCase();
   const entry = {
     id: `${ts}-${issueKey}`,
     issueKey,
     projectKey: cleanProject,
-    decision: String(decision).toUpperCase(),
+    decision: cleanDecision,
     rationale: String(rationale || '').trim(),
     actor: actor || 'Team Member',
     source,
@@ -80,16 +104,24 @@ export async function saveDecision({
   const revTs = String(9999999999999 - ts).padStart(13, '0');
   const entryKey = `${LEDGER_ENTRY_PREFIX}${cleanProject}:${revTs}:${issueKey}`;
 
-  await Promise.all([
-    kvs.set(entryKey, entry),
-    kvs.set(`${DECISION_LATEST_PREFIX}${issueKey}`, entry),
-  ]);
+  if (cleanDecision.startsWith('PROPOSED_')) {
+    await Promise.all([
+      kvs.set(entryKey, entry),
+      kvs.set(`${PROPOSAL_LATEST_PREFIX}${issueKey}`, entry),
+    ]);
+  } else {
+    await Promise.all([
+      kvs.set(entryKey, entry),
+      kvs.set(`${DECISION_LATEST_PREFIX}${issueKey}`, entry),
+      clearPendingProposal(issueKey),
+    ]);
+  }
 
   return entry;
 }
 
 /**
- * Lists immutable ledger entries via KVS prefix query (scoped to project when given).
+ * Lists append-only ledger entries via KVS prefix query (scoped to project when given).
  */
 export async function listRecentDecisions(projectKey = null, limit = 50) {
   try {

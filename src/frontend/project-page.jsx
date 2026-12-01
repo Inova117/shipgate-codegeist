@@ -244,8 +244,8 @@ const ProjectControlTower = () => {
             <Tag
               text={
                 scan.teamworkGraph?.connected
-                  ? `Teamwork Graph: Connected (${scan.teamworkGraph.nodeCount} work edges)`
-                  : 'Teamwork Graph: Fallback Mode'
+                  ? `Owner Work Graph: ${scan.teamworkGraph.nodeCount} edges`
+                  : 'Owner Work Graph: 0 edges'
               }
               color={scan.teamworkGraph?.connected ? 'teal' : 'grey'}
             />
@@ -255,7 +255,7 @@ const ProjectControlTower = () => {
         <Tabs id="shipgate-tower-tabs">
           <TabList>
             <Tab>Active Release Queue</Tab>
-            <Tab>Immutable Decision Ledger</Tab>
+            <Tab>Append-Only Decision Ledger</Tab>
             <Tab>Rovo Agent, MCP &amp; Teamwork Graph</Tab>
           </TabList>
 
