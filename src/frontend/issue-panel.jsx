@@ -327,7 +327,7 @@ const App = () => {
                 text={
                   report.contextSummary.teamworkGraphConnected
                     ? `Owner Work Graph: ${report.contextSummary.teamworkGraphNodes} assigned edges`
-                    : 'Owner Work Graph: Not queried'
+                    : `Owner Work Graph: ${report.gates?.[4]?.details?.teamworkGraph?.diagnostic || '0 edges'}`
                 }
                 color={report.contextSummary.teamworkGraphConnected ? 'teal' : 'grey'}
               />

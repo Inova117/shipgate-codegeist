@@ -14,7 +14,7 @@ ShipGate stores only minimal, site-scoped governance metadata in Atlassian Forge
 - Canonical Confluence Readiness Brief page ID pointers and demo-seeder idempotency markers.
 
 ## 3. Permissions & User Authorization
-Interactive actions execute using Atlassian user-scoped authorization (`.asUser()`), respecting each user's Jira, Confluence, and Teamwork Graph permissions. Approving or waiving release gates requires verified Jira project approver permissions (`ADMINISTER_PROJECTS` or `RESOLVE_ISSUES`).
+Interactive actions execute using Atlassian user-scoped authorization (`.asUser()`), respecting each user's Jira, Confluence, and Teamwork Graph permissions. Approving or waiving release gates requires verified Jira project administrator permissions (`ADMINISTER_PROJECTS`).
 
 ## 4. Data Retention & Deletion
 Uninstalling ShipGate from your Atlassian site deletes all Forge-managed app storage associated with that installation according to Atlassian Forge lifecycle policies.
