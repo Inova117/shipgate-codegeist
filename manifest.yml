@@ -1,0 +1,188 @@
+modules:
+  jira:issuePanel:
+    - key: shipgate-issue-panel
+      resource: issue-panel-ui
+      resolver:
+        function: ui-resolver
+      render: native
+      title: ShipGate Readiness
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
+  jira:projectPage:
+    - key: shipgate-project-dashboard
+      resource: project-page-ui
+      resolver:
+        function: ui-resolver
+      render: native
+      title: ShipGate Control Tower
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
+  rovo:agent:
+    - key: shipgate-guardian
+      name: ShipGate Guardian
+      description: Context-aware release readiness guardian that audits Jira blockers, Confluence ADRs, incidents, and Teamwork Graph before shipping.
+      prompt: >
+        You are ShipGate Guardian, a Principal Release & Context Readiness Engineer built on Atlassian Forge.
+        Your mission is to help software teams ship with confidence by surfacing hidden context across Jira, Confluence, and Atlassian Teamwork Graph before code or releases ship.
+
+        Follow these strict operating rules:
+        1. NEVER guess readiness or invent blockers. Always call `evaluate-issue-readiness` for a specific Jira issue key or `scan-project-release` for a Jira project key.
+        2. Report the exact Readiness Score (0-100), Verdict (SHIP / CAUTION / BLOCK), and cite every real Jira blocker key, Confluence ADR/postmortem page, and Teamwork Graph signal returned by the tools.
+        3. If the user asks to document readiness or create an audit brief, invoke `publish-readiness-brief`.
+        4. If the user asks to formally approve, block, or waive a gate, ask for a concise rationale (if not provided) and invoke `record-ship-decision`.
+        5. Keep responses crisp, structured, and actionable with concrete next steps to unblock shipping.
+      followUpPrompt: >
+        Offer the single highest-leverage next step (such as publishing a Confluence Readiness Brief, recording a formal waiver/approval, or scanning the full project release).
+      conversationStarters:
+        - Audit release readiness for a Jira issue
+        - Scan our Jira project for hidden release blockers
+        - Publish a Confluence Readiness Brief for an issue
+        - Record a formal ship approval or risk waiver
+      actions:
+        - evaluate-issue-readiness
+        - scan-project-release
+        - publish-readiness-brief
+        - record-ship-decision
+      skills:
+        - shipgate-readiness-skill
+
+  rovo:skill:
+    - key: shipgate-readiness-skill
+      source:
+        dir: skills/shipgate-readiness
+      dependencies:
+        tools:
+          - evaluate-issue-readiness
+          - scan-project-release
+          - publish-readiness-brief
+          - record-ship-decision
+
+  rovo:mcp:
+    - key: shipgate-mcp
+      name: ShipGate Context MCP
+      tools:
+        - evaluate-issue-readiness
+        - scan-project-release
+        - publish-readiness-brief
+        - record-ship-decision
+
+  action:
+    - key: evaluate-issue-readiness
+      name: Evaluate Issue Readiness
+      function: action-evaluate-issue
+      actionVerb: GET
+      description: Audits a Jira issue across 5 context gates (Jira blockers, Confluence ADRs/specs, incident memory, ownership, and Teamwork Graph) and returns a 0-100 readiness score and Ship/Caution/Block verdict.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key to audit, for example KAN-1 or PAY-42.
+
+    - key: scan-project-release
+      name: Scan Project Release Readiness
+      function: action-scan-project
+      actionVerb: GET
+      description: Scans active Jira issues in a project to compute release readiness distribution, average score, and top cross-product blockers and ADR risks.
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: true
+          description: The Jira project key to scan, for example KAN or PAY.
+        maxIssues:
+          title: Max Issues
+          type: number
+          required: false
+          description: Optional maximum number of active issues to evaluate (default 15, max 25).
+
+    - key: publish-readiness-brief
+      name: Publish Confluence Readiness Brief
+      function: action-publish-brief
+      actionVerb: CREATE
+      description: Evaluates a Jira issue and creates a structured Confluence Release Readiness & Risk Brief page in the target Confluence space with full gate citations.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key to document in Confluence.
+        spaceKey:
+          title: Confluence Space Key
+          type: string
+          required: false
+          description: Optional Confluence space key where the brief should be created; auto-detects the first accessible space if omitted.
+
+    - key: record-ship-decision
+      name: Record Ship Decision
+      function: action-record-decision
+      actionVerb: CREATE
+      description: Records a formal APPROVE, BLOCK, or WAIVE ship decision with rationale in ShipGate's Forge Storage Decision Ledger and posts an audit comment to the Jira issue.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key for which the ship decision is recorded.
+        decision:
+          title: Decision
+          type: string
+          required: true
+          description: One of APPROVE, BLOCK, or WAIVE.
+        rationale:
+          title: Rationale
+          type: string
+          required: true
+          description: Clear engineering or risk justification for this ship decision.
+
+  trigger:
+    - key: shipgate-issue-updated
+      function: trigger-issue-updated
+      events:
+        - avi:jira:updated:issue
+
+  function:
+    - key: ui-resolver
+      handler: index.uiHandler
+    - key: action-evaluate-issue
+      handler: index.actionEvaluateIssue
+    - key: action-scan-project
+      handler: index.actionScanProject
+    - key: action-publish-brief
+      handler: index.actionPublishBrief
+    - key: action-record-decision
+      handler: index.actionRecordDecision
+    - key: trigger-issue-updated
+      handler: index.onIssueUpdated
+
+resources:
+  - key: issue-panel-ui
+    path: src/frontend/issue-panel.jsx
+  - key: project-page-ui
+    path: src/frontend/project-page.jsx
+
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:confluence-content.summary
+    - read:confluence-content.all
+    - read:confluence-space.summary
+    - search:confluence
+    - write:confluence-content
+    - read:page:confluence
+    - write:page:confluence
+    - read:space:confluence
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 512
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/c9ad6f37-150b-433a-8c9b-a30d0b78191c

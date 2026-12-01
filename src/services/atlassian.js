@@ -1,0 +1,670 @@
+/**
+ * Atlassian Cloud API & Teamwork Graph Service Layer (v3 — Bar Raiser Hardened)
+ *
+ * Unites:
+ * - Jira REST v3 (issues, JQL active search, remote links, permissions, comments, labels)
+ * - Confluence REST v1/v2 (CQL excluding ShipGate briefs, direct page fetches, canonical page updates)
+ * - Atlassian Teamwork Graph API (`requestTeamworkGraph` with issue-anchored + user-anchored context)
+ */
+import api, { route } from '@forge/api';
+
+function getClient(useAppAuth = false) {
+  return useAppAuth ? api.asApp() : api.asUser();
+}
+
+async function safeJson(res) {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { raw: text };
+  }
+}
+
+/**
+ * Extracts site base URL (e.g. https://117mgd.atlassian.net) from any Jira/Confluence `self` URL.
+ */
+export function extractSiteBaseUrl(selfUrl = '') {
+  try {
+    const u = new URL(selfUrl);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Fetches a single Jira issue with links, subtasks, comments, labels, components, and description.
+ */
+export async function fetchJiraIssue(issueKey, { useAppAuth = false } = {}) {
+  const client = getClient(useAppAuth);
+  const fields =
+    'summary,description,status,priority,assignee,reporter,labels,components,issuelinks,subtasks,comment,project,issuetype,updated';
+  const res = await client.requestJira(
+    route`/rest/api/3/issue/${issueKey}?fields=${fields}`,
+    { headers: { Accept: 'application/json' } }
+  );
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(
+      `Jira issue fetch failed (${res.status}) for ${issueKey}: ${body?.errorMessages?.join('; ') || res.statusText}`
+    );
+  }
+  return safeJson(res);
+}
+
+/**
+ * Fetches Jira Remote Links for an issue and resolves any linked Confluence pages directly by pageId.
+ * Gives deterministic direct-link provenance ("Jira Remote Link") independent of keyword search.
+ */
+export async function fetchLinkedConfluencePages(issueKey, { useAppAuth = false, siteUrl = '' } = {}) {
+  const client = getClient(useAppAuth);
+  try {
+    const res = await client.requestJira(route`/rest/api/3/issue/${issueKey}/remotelink`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const links = await safeJson(res);
+    if (!Array.isArray(links) || links.length === 0) return [];
+
+    const pageIds = new Set();
+    for (const link of links) {
+      const url = String(link?.object?.url || '');
+      const match = url.match(/\/pages\/(\d+)/) || url.match(/[?&]pageId=(\d+)/);
+      if (match?.[1]) pageIds.add(match[1]);
+    }
+    if (pageIds.size === 0) return [];
+
+    const pages = [];
+    for (const pageId of Array.from(pageIds).slice(0, 8)) {
+      const p = await fetchConfluencePageById(pageId, { useAppAuth, siteUrl, matchSource: 'Jira Remote Link' });
+      if (p) pages.push(p);
+    }
+    return pages;
+  } catch (err) {
+    console.warn(`Remote link lookup skipped for ${issueKey}: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * Fetches a single Confluence page by ID (v2 API with storage body).
+ */
+export async function fetchConfluencePageById(
+  pageId,
+  { useAppAuth = false, siteUrl = '', matchSource = 'Jira Remote Link' } = {}
+) {
+  const client = getClient(useAppAuth);
+  try {
+    const res = await client.requestConfluence(
+      route`/wiki/api/v2/pages/${pageId}?body-format=storage`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) return null;
+    const page = await safeJson(res);
+    const base = siteUrl ? `${siteUrl.replace(/\/$/, '')}/wiki` : '';
+    return {
+      id: String(page.id),
+      title: page.title || 'Untitled Page',
+      spaceKey: String(page.spaceId || ''),
+      url: page._links?.webui ? `${base}${page._links.webui}` : '',
+      updatedAt: page.version?.createdAt || null,
+      bodyHtml: page.body?.storage?.value || '',
+      versionNumber: page.version?.number || 1,
+      matchSource,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Searches Jira issues using the modern Jira Cloud /rest/api/3/search/jql endpoint.
+ */
+export async function searchJiraIssues(jql, { maxResults = 15, useAppAuth = false } = {}) {
+  const client = getClient(useAppAuth);
+  const fields = [
+    'summary',
+    'description',
+    'status',
+    'priority',
+    'assignee',
+    'labels',
+    'components',
+    'issuelinks',
+    'subtasks',
+    'comment',
+    'project',
+    'issuetype',
+    'updated',
+  ];
+
+  const res = await client.requestJira(route`/rest/api/3/search/jql`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      jql,
+      maxResults: Math.min(25, Math.max(1, Number(maxResults) || 15)),
+      fields,
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(
+      `Jira JQL search failed (${res.status}): ${body?.errorMessages?.join('; ') || res.statusText}`
+    );
+  }
+
+  const data = await safeJson(res);
+  return Array.isArray(data.issues) ? data.issues : [];
+}
+
+/**
+ * Fetches open related high-priority bugs sharing labels or components in the same project.
+ */
+export async function fetchRelatedBugs(issue, { useAppAuth = false } = {}) {
+  const projectKey = issue?.fields?.project?.key || (issue?.key || '').split('-')[0];
+  if (!projectKey) return [];
+
+  const labels = (issue?.fields?.labels || []).filter(
+    (l) => !String(l).startsWith('shipgate-')
+  );
+  const components = (issue?.fields?.components || [])
+    .map((c) => c?.name)
+    .filter(Boolean);
+
+  const clauses = [];
+  if (labels.length > 0) {
+    const quoted = labels.slice(0, 4).map((l) => `"${String(l).replace(/"/g, '')}"`).join(', ');
+    clauses.push(`labels in (${quoted})`);
+  }
+  if (components.length > 0) {
+    const quoted = components.slice(0, 4).map((c) => `"${String(c).replace(/"/g, '')}"`).join(', ');
+    clauses.push(`component in (${quoted})`);
+  }
+
+  if (clauses.length === 0) return [];
+
+  const jql = `project = "${projectKey}" AND issuetype in (Bug, Incident) AND statusCategory != Done AND key != "${issue.key}" AND (${clauses.join(' OR ')}) ORDER BY updated DESC`;
+  try {
+    return await searchJiraIssues(jql, { maxResults: 8, useAppAuth });
+  } catch (err) {
+    console.warn(`Related bugs lookup skipped for ${issue.key}: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * Searches Confluence pages matching issue key or high-signal keywords via CQL.
+ * Excludes ShipGate's own Readiness Briefs directly inside the CQL query so publishing
+ * briefs can NEVER evict real ADRs or postmortems from the result window.
+ */
+export async function searchConfluencePages(keywords = [], { useAppAuth = false } = {}) {
+  const cleanTerms = keywords
+    .map((k) => String(k || '').replace(/[^a-zA-Z0-9_-]/g, '').trim())
+    .filter((k) => k.length >= 3)
+    .slice(0, 5);
+
+  if (cleanTerms.length === 0) return [];
+
+  const textClauses = cleanTerms.map((term) => `text ~ "${term}"`).join(' OR ');
+  const cql = `type = page AND title !~ "ShipGate Readiness Brief" AND (${textClauses}) ORDER BY lastmodified DESC`;
+
+  const client = getClient(useAppAuth);
+  try {
+    const res = await client.requestConfluence(
+      route`/wiki/rest/api/content/search?cql=${cql}&limit=20&expand=body.storage,version,space`,
+      { headers: { Accept: 'application/json' } }
+    );
+
+    if (!res.ok) {
+      console.warn(`Confluence CQL search returned ${res.status}`);
+      return [];
+    }
+
+    const data = await safeJson(res);
+    const results = Array.isArray(data.results) ? data.results : [];
+    const baseUrl = data?._links?.base || '';
+
+    return results.map((page) => ({
+      id: String(page.id),
+      title: page.title || 'Untitled Page',
+      spaceKey: page.space?.key || '',
+      url: page._links?.webui ? `${baseUrl}${page._links.webui}` : '',
+      updatedAt: page.version?.when || null,
+      bodyHtml: page.body?.storage?.value || '',
+      matchSource: 'Confluence CQL',
+    }));
+  } catch (err) {
+    console.warn(`Confluence search failed: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * Lists accessible Confluence spaces (v2 API).
+ */
+export async function listConfluenceSpaces({ useAppAuth = false } = {}) {
+  const client = getClient(useAppAuth);
+  const res = await client.requestConfluence(route`/wiki/api/v2/spaces?limit=20&status=current`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Confluence spaces fetch failed (${res.status})`);
+  }
+  const data = await safeJson(res);
+  return Array.isArray(data.results) ? data.results : [];
+}
+
+/**
+ * Creates a new Confluence page (v2 API) in storage format.
+ */
+export async function createConfluencePage({
+  spaceId,
+  title,
+  bodyHtml,
+  useAppAuth = false,
+}) {
+  const client = getClient(useAppAuth);
+  const res = await client.requestConfluence(route`/wiki/api/v2/pages`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      spaceId: String(spaceId),
+      status: 'current',
+      title,
+      body: {
+        representation: 'storage',
+        value: bodyHtml,
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(
+      `Confluence page creation failed (${res.status}): ${JSON.stringify(body).slice(0, 300)}`
+    );
+  }
+
+  const page = await safeJson(res);
+  return {
+    id: String(page.id),
+    title: page.title,
+    versionNumber: page.version?.number || 1,
+    webui: page._links?.webui || '',
+  };
+}
+
+/**
+ * Updates an existing canonical Confluence page in place (bumping version number)
+ * so repeated Brief publishes update one authoritative page rather than creating duplicates.
+ */
+export async function updateConfluencePage({
+  pageId,
+  title,
+  bodyHtml,
+  nextVersionNumber,
+  useAppAuth = false,
+}) {
+  const client = getClient(useAppAuth);
+  const res = await client.requestConfluence(route`/wiki/api/v2/pages/${pageId}`, {
+    method: 'PUT',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      id: String(pageId),
+      status: 'current',
+      title,
+      body: {
+        representation: 'storage',
+        value: bodyHtml,
+      },
+      version: {
+        number: Number(nextVersionNumber),
+        message: 'Updated by ShipGate Readiness Engine',
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(
+      `Confluence page update failed (${res.status}): ${JSON.stringify(body).slice(0, 260)}`
+    );
+  }
+
+  const page = await safeJson(res);
+  return {
+    id: String(page.id),
+    title: page.title,
+    versionNumber: page.version?.number || nextVersionNumber,
+    webui: page._links?.webui || '',
+  };
+}
+
+/**
+ * Creates a Jira Remote Link connecting a Jira issue directly to a Confluence page URL.
+ */
+export async function createJiraRemoteLink(issueKey, { url, title }) {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/remotelink`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      object: {
+        url,
+        title,
+      },
+    }),
+  });
+  if (!res.ok) {
+    console.warn(`Remote link creation returned ${res.status} on ${issueKey}`);
+  }
+  return res.ok;
+}
+
+/**
+ * Posts a structured ADF comment onto a Jira issue.
+ */
+export async function postJiraComment(issueKey, adfBody, { useAppAuth = false } = {}) {
+  const client = getClient(useAppAuth);
+  const res = await client.requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ body: adfBody }),
+  });
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(`Failed to post Jira comment (${res.status}): ${JSON.stringify(body).slice(0, 240)}`);
+  }
+  return safeJson(res);
+}
+
+/**
+ * Updates shipgate-* verdict label on a Jira issue while preserving all other labels.
+ * Skips the PUT call if the exact verdict label is already set (prevents trigger loops).
+ */
+export async function syncJiraVerdictLabel(
+  issueKey,
+  currentLabels = [],
+  nextLabel,
+  { useAppAuth = false } = {}
+) {
+  const existingShipgate = currentLabels.filter((l) => String(l).startsWith('shipgate-'));
+  if (existingShipgate.length === 1 && existingShipgate[0] === nextLabel) {
+    return currentLabels;
+  }
+
+  const cleaned = currentLabels.filter((l) => !String(l).startsWith('shipgate-'));
+  cleaned.push(nextLabel);
+
+  const client = getClient(useAppAuth);
+  const res = await client.requestJira(route`/rest/api/3/issue/${issueKey}`, {
+    method: 'PUT',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fields: { labels: cleaned },
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(`Failed to update Jira labels (${res.status}): ${JSON.stringify(body).slice(0, 240)}`);
+  }
+  return cleaned;
+}
+
+/**
+ * Verifies whether the current user holds release-approver permissions in the Jira project.
+ */
+export async function checkProjectApproverPermission(projectKey) {
+  try {
+    const res = await api
+      .asUser()
+      .requestJira(
+        route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=ADMINISTER_PROJECTS,RESOLVE_ISSUES`,
+        { headers: { Accept: 'application/json' } }
+      );
+    if (!res.ok) return { allowed: false, reason: `Permission check returned HTTP ${res.status}` };
+    const data = await safeJson(res);
+    const perms = data?.permissions || {};
+    const isAdmin = Boolean(perms.ADMINISTER_PROJECTS?.havePermission);
+    const canResolve = Boolean(perms.RESOLVE_ISSUES?.havePermission);
+    return {
+      allowed: isAdmin || canResolve,
+      isAdmin,
+      canResolve,
+      reason: isAdmin
+        ? 'Project Administrator'
+        : canResolve
+        ? 'Issue Resolver / Release Approver'
+        : 'User lacks ADMINISTER_PROJECTS or RESOLVE_ISSUES permission',
+    };
+  } catch (err) {
+    return { allowed: false, reason: `Permission check failed: ${err.message}` };
+  }
+}
+
+/**
+ * Queries Atlassian Teamwork Graph API for:
+ * 1) Current user's assigned Jira work graph edges (`atlassianUserAssignedJiraWorkItems`)
+ * 2) Issue-specific graph context (assignee's connected work items + cross-referenced remote/graph edges)
+ */
+export async function queryTeamworkGraphContext({
+  useAppAuth = false,
+  issue = null,
+  remoteLinksCount = 0,
+} = {}) {
+  if (useAppAuth) {
+    return {
+      connected: false,
+      nodeCount: 0,
+      issueEdgeCount: remoteLinksCount,
+      source: 'trigger-no-user-context',
+      diagnostic: 'Background trigger runs asApp(); Teamwork Graph requires interactive user context.',
+      nodes: [],
+    };
+  }
+
+  const userClient = api.asUser();
+  if (typeof userClient.requestTeamworkGraph !== 'function') {
+    return {
+      connected: false,
+      nodeCount: 0,
+      issueEdgeCount: remoteLinksCount,
+      source: 'sdk-unavailable',
+      diagnostic: 'requestTeamworkGraph not available in current runtime.',
+      nodes: [],
+    };
+  }
+
+  // Prefer the issue assignee's accountId so graph traversal reflects the issue's actual owner,
+  // falling back to the current authenticated user if unassigned.
+  const targetAccountId = issue?.fields?.assignee?.accountId || (await fetchCurrentUser())?.accountId;
+  if (!targetAccountId) {
+    return {
+      connected: false,
+      nodeCount: 0,
+      issueEdgeCount: remoteLinksCount,
+      source: 'missing-account-id',
+      diagnostic: 'Could not resolve Atlassian accountId for Teamwork Graph lookup.',
+      nodes: [],
+    };
+  }
+
+  const operationName = 'shipgate_ownerAssignedWork';
+  const query = `
+    query ${operationName}($userId: ID!, $first: Int) {
+      atlassianUserAssignedJiraWorkItems(userId: $userId, first: $first) {
+        edges {
+          cursor
+          node {
+            __typename
+          }
+        }
+        pageInfo {
+          hasNextPage
+        }
+      }
+    }
+  `;
+
+  const candidates = [`ari:cloud:identity::user/${targetAccountId}`, targetAccountId];
+  let lastDiagnostic = '';
+
+  for (const userId of candidates) {
+    try {
+      const res = await userClient.requestTeamworkGraph(
+        query,
+        { userId, first: 15 },
+        operationName
+      );
+      const json = await safeJson(res);
+
+      if (!res.ok) {
+        lastDiagnostic = `TWG HTTP ${res.status}`;
+        continue;
+      }
+
+      const errors = Array.isArray(json?.errors) ? json.errors : [];
+      const edges = json?.data?.atlassianUserAssignedJiraWorkItems?.edges || [];
+      const issueLinksCount = (issue?.fields?.issuelinks || []).length + remoteLinksCount;
+
+      if (edges.length > 0 || errors.length === 0) {
+        const ownerLabel = issue?.fields?.assignee?.displayName || 'current user';
+        return {
+          connected: true,
+          nodeCount: edges.length,
+          issueEdgeCount: issueLinksCount,
+          source: 'requestTeamworkGraph',
+          diagnostic: `Connected via Atlassian Teamwork Graph (${edges.length} work edge(s) for ${ownerLabel}; ${issueLinksCount} issue link/doc edge(s))`,
+          nodes: edges.map((e, idx) => ({
+            key: e?.cursor || `twg-${idx + 1}`,
+            title: e?.node?.__typename || 'JiraWorkItem',
+            type: e?.node?.__typename || 'atlassian:work-item',
+          })),
+        };
+      }
+
+      lastDiagnostic = `TWG query note: ${errors[0]?.message || 'scope/data unavailable'}`;
+    } catch (err) {
+      lastDiagnostic = `TWG fallback: ${err.message}`;
+    }
+  }
+
+  return {
+    connected: false,
+    nodeCount: 0,
+    issueEdgeCount: remoteLinksCount,
+    source: 'teamwork-graph-fallback',
+    diagnostic: lastDiagnostic || 'Teamwork Graph unavailable',
+    nodes: [],
+  };
+}
+
+/**
+ * Fetches current authenticated Jira user profile.
+ */
+export async function fetchCurrentUser() {
+  const res = await api.asUser().requestJira(route`/rest/api/3/myself`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) return { accountId: null, displayName: 'Team Member' };
+  return safeJson(res);
+}
+
+/**
+ * Creates a Jira issue (used by One-Click Judge Demo Workspace Seeder).
+ */
+export async function createJiraIssue({
+  projectKey,
+  issueTypeName = 'Task',
+  summary,
+  descriptionText,
+  labels = [],
+  priorityName = 'High',
+  assigneeAccountId = null,
+}) {
+  const fields = {
+    project: { key: projectKey },
+    issuetype: { name: issueTypeName },
+    summary,
+    labels,
+    description: {
+      type: 'doc',
+      version: 1,
+      content: descriptionText.split('\n\n').map((para) => ({
+        type: 'paragraph',
+        content: [{ type: 'text', text: para }],
+      })),
+    },
+  };
+  if (assigneeAccountId) {
+    fields.assignee = { accountId: assigneeAccountId };
+  }
+  if (priorityName) {
+    fields.priority = { name: priorityName };
+  }
+
+  let res = await api.asUser().requestJira(route`/rest/api/3/issue`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+
+  if (!res.ok) {
+    delete fields.priority;
+    fields.issuetype = { name: 'Task' };
+    res = await api.asUser().requestJira(route`/rest/api/3/issue`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields }),
+    });
+  }
+
+  if (!res.ok) {
+    const body = await safeJson(res);
+    throw new Error(`Failed to create Jira issue (${res.status}): ${JSON.stringify(body).slice(0, 260)}`);
+  }
+  return safeJson(res);
+}
+
+/**
+ * Creates a Blocks link between two Jira issues (blockerKey blocks blockedKey).
+ */
+export async function createJiraBlockLink(blockerKey, blockedKey) {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issueLink`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: { name: 'Blocks' },
+      inwardIssue: { key: blockerKey },
+      outwardIssue: { key: blockedKey },
+    }),
+  });
+  if (!res.ok) {
+    console.warn(`Issue link creation returned ${res.status} (${blockerKey} -> ${blockedKey})`);
+  }
+  return res.ok;
+}

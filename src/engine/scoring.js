@@ -1,0 +1,915 @@
+/**
+ * ShipGate Deterministic Context-Readiness Scoring Engine (v3 — Bar Raiser Hardened)
+ *
+ * Pure module (zero Forge runtime dependencies) so every scoring gate,
+ * negation guard, fingerprint invalidation, provenance rule, and formatter
+ * is exhaustively verified via `npm test`.
+ */
+
+const DONE_STATUS_CATEGORIES = new Set(['done']);
+const DONE_STATUS_NAMES = new Set([
+  'done',
+  'closed',
+  'resolved',
+  'released',
+  'complete',
+  'completed',
+  'shipped',
+  "won't do",
+  'cancelled',
+  'canceled',
+]);
+
+const SEVERE_RISK_MARKERS = [
+  { pattern: /\bSECURITY\s+REVIEW\s+PENDING\b/gi, label: 'SECURITY REVIEW PENDING', severe: true },
+  { pattern: /\bOPEN\s+QUESTION\b/gi, label: 'OPEN QUESTION', severe: true },
+  { pattern: /\bDECISION\s+NEEDED\b/gi, label: 'DECISION NEEDED', severe: true },
+  { pattern: /\bUNRESOLVED\b/gi, label: 'UNRESOLVED', severe: true },
+];
+
+const GENERAL_RISK_MARKERS = [
+  ...SEVERE_RISK_MARKERS,
+  { pattern: /\bBLOCKED\b/gi, label: 'BLOCKED', severe: false },
+  { pattern: /\bTBD\b/gi, label: 'TBD', severe: false },
+  { pattern: /\bTODO\b/gi, label: 'TODO', severe: false },
+];
+
+const NEGATED_SIGN_OFF_PATTERNS = [
+  /\b(not|never|no|don't|do not|cannot|can't|pending|awaiting|needs|without|unapproved|rejected|blocked from)\s+(yet\s+|being\s+)?(lgtm|approved|approval|sign[-\s]?off|ready to ship|qa passed|verified|security approved)\b/i,
+  /\b(lgtm|approved|sign[-\s]?off|ready to ship|qa passed)\s+(is\s+)?(not|pending|blocked|failed|rejected|denied)\b/i,
+];
+
+const SIGN_OFF_PATTERNS = [
+  /\b(lgtm|approved|sign[-\s]?off|ready to ship|qa passed|verified in staging|security approved)\b/i,
+];
+
+const ACCEPTANCE_PATTERNS = [
+  /\b(acceptance criteria|definition of done|verification|test plan|rollout plan|rollback)\b/i,
+];
+
+const POSTMORTEM_KEYWORDS = [
+  'postmortem',
+  'post-mortem',
+  'incident',
+  'outage',
+  'retrospective',
+  'sev1',
+  'sev-1',
+  'sev2',
+  'rca',
+  'root cause',
+];
+
+const ADR_KEYWORDS = [
+  'adr',
+  'architecture',
+  'rfc',
+  'design doc',
+  'spec',
+  'runbook',
+  'release',
+  'decision',
+  'security',
+];
+
+const DIRECT_PROVENANCE = new Set(['Teamwork Graph', 'Jira Remote Link', 'Issue Key Mention']);
+
+/**
+ * Recursively extracts plain text from Jira Atlassian Document Format (ADF)
+ * or falls back cleanly for plain strings.
+ */
+export function extractAdfText(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) return node.map(extractAdfText).filter(Boolean).join(' ');
+  const parts = [];
+  if (typeof node.text === 'string') parts.push(node.text);
+  if (Array.isArray(node.content)) {
+    for (const child of node.content) {
+      const childText = extractAdfText(child);
+      if (childText) parts.push(childText);
+    }
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Strips Confluence storage XHTML tags into normalized plain text.
+ */
+export function stripHtml(html) {
+  if (!html || typeof html !== 'string') return '';
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Checks whether a Jira status object represents a completed/terminal state.
+ */
+export function isStatusDone(status) {
+  if (!status) return false;
+  const catKey = (status.statusCategory?.key || '').toLowerCase();
+  if (DONE_STATUS_CATEGORIES.has(catKey)) return true;
+  const name = (status.name || '').toLowerCase().trim();
+  return DONE_STATUS_NAMES.has(name);
+}
+
+/**
+ * Checks whether a comment is a genuine positive QA/review sign-off,
+ * rejecting negated phrasing ("not approved", "pending approval") and ShipGate's own comments.
+ */
+export function isPositiveSignOffComment(text) {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (trimmed.startsWith('ShipGate Readiness Audit')) return false;
+
+  // Evaluate sentence-by-sentence so a negated sentence doesn't mask an unrelated positive sentence,
+  // while "Not approved yet" is cleanly rejected.
+  const sentences = trimmed.split(/[.!?\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    if (NEGATED_SIGN_OFF_PATTERNS.some((neg) => neg.test(sentence))) {
+      continue;
+    }
+    if (SIGN_OFF_PATTERNS.some((pos) => pos.test(sentence))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Scans text for unresolved risk markers.
+ * Direct-linked pages check all markers; weaker CQL keyword matches only check severe markers
+ * to avoid noisy false positives on general company docs.
+ */
+export function detectUnresolvedMarkers(text, { strictDirectLink = true } = {}) {
+  if (!text || typeof text !== 'string') return [];
+  const list = strictDirectLink ? GENERAL_RISK_MARKERS : SEVERE_RISK_MARKERS;
+  const findings = [];
+  for (const { pattern, label, severe } of list) {
+    const matches = text.match(pattern);
+    if (matches && matches.length > 0) {
+      findings.push({ marker: label, count: matches.length, severe });
+    }
+  }
+  return findings;
+}
+
+/**
+ * Extracts high-signal domain tokens from a Jira issue for cross-product matching.
+ */
+export function extractIssueKeywords(issue) {
+  const fields = issue?.fields || {};
+  const tokens = new Set();
+
+  if (issue?.key) tokens.add(issue.key.toUpperCase());
+
+  for (const label of fields.labels || []) {
+    const clean = String(label).trim().toLowerCase();
+    if (clean.length >= 3 && !clean.startsWith('shipgate-')) tokens.add(clean);
+  }
+  for (const comp of fields.components || []) {
+    const clean = String(comp?.name || '').trim().toLowerCase();
+    if (clean.length >= 3) tokens.add(clean);
+  }
+
+  const stopWords = new Set([
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'when',
+    'will', 'have', 'been', 'are', 'was', 'were', 'not', 'can', 'use',
+    'add', 'fix', 'update', 'create', 'new', 'issue', 'task', 'story',
+    'bug', 'feature', 'test', 'work', 'item', 'jira', 'confluence',
+  ]);
+
+  const summaryWords = String(fields.summary || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !stopWords.has(w));
+
+  for (const word of summaryWords.slice(0, 6)) {
+    tokens.add(word);
+  }
+
+  return Array.from(tokens);
+}
+
+/**
+ * Computes a deterministic state fingerprint for an issue's risk posture.
+ * Used to bind APPROVE / WAIVE decisions to the exact known risks so any new
+ * blocker, ADR risk marker, or high-priority bug automatically invalidates stale waivers.
+ */
+export function computeStateFingerprint({
+  openBlockerKeys = [],
+  adrRiskTokens = [],
+  openHighBugKeys = [],
+}) {
+  const norm = (arr) =>
+    Array.from(new Set(arr.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean)))
+      .sort()
+      .join(',');
+  const raw = `B:[${norm(openBlockerKeys)}]|A:[${norm(adrRiskTokens)}]|R:[${norm(openHighBugKeys)}]`;
+  // Lightweight deterministic FNV-1a 32-bit hex digest (zero external deps)
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `sg-${hash.toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Classifies a Confluence page as 'postmortem', 'adr', or 'doc', detects provenance,
+ * and parses unresolved risk markers.
+ */
+export function analyzeConfluencePage(page, nowMs = Date.now(), issueKey = '') {
+  const title = String(page?.title || 'Untitled Page');
+  const titleLower = title.toLowerCase();
+  const bodyHtml = page?.bodyHtml || page?.body?.storage?.value || '';
+  const bodyText = stripHtml(bodyHtml);
+  const combined = `${title} ${bodyText}`;
+
+  const isPostmortem = POSTMORTEM_KEYWORDS.some((kw) => titleLower.includes(kw));
+  const isAdr = !isPostmortem && ADR_KEYWORDS.some((kw) => titleLower.includes(kw));
+  const kind = isPostmortem ? 'postmortem' : isAdr ? 'adr' : 'doc';
+
+  let matchSource = page?.matchSource || 'Confluence CQL';
+  if (
+    matchSource === 'Confluence CQL' &&
+    issueKey &&
+    combined.toUpperCase().includes(String(issueKey).toUpperCase())
+  ) {
+    matchSource = 'Issue Key Mention';
+  }
+
+  const isDirectMatch = DIRECT_PROVENANCE.has(matchSource);
+  const unresolvedMarkers = detectUnresolvedMarkers(combined, {
+    strictDirectLink: isDirectMatch,
+  });
+
+  const updatedAt = page?.updatedAt || page?.version?.createdAt || null;
+  let ageDays = null;
+  let isStale = false;
+  if (updatedAt) {
+    const ts = Date.parse(updatedAt);
+    if (!Number.isNaN(ts)) {
+      ageDays = Math.max(0, Math.floor((nowMs - ts) / (1000 * 60 * 60 * 24)));
+      isStale = ageDays > 90;
+    }
+  }
+
+  return {
+    id: String(page?.id || ''),
+    title,
+    url: page?.url || '',
+    spaceKey: page?.spaceKey || '',
+    kind,
+    matchSource,
+    isDirectMatch,
+    updatedAt,
+    ageDays,
+    isStale,
+    unresolvedMarkers,
+    unresolvedCount: unresolvedMarkers.reduce((acc, m) => acc + m.count, 0),
+    hasSevereMarker: unresolvedMarkers.some((m) => m.severe),
+    excerpt: bodyText.slice(0, 220),
+  };
+}
+
+/**
+ * Evaluates Gate 1: Dependency & Blocker Gate (weight: 30 points).
+ */
+function evaluateBlockerGate(issue, siteUrl = '') {
+  const fields = issue?.fields || {};
+  const issuelinks = fields.issuelinks || [];
+  const subtasks = fields.subtasks || [];
+  const base = siteUrl ? siteUrl.replace(/\/$/, '') : '';
+
+  const openBlockers = [];
+  const resolvedBlockers = [];
+  const linkedRelated = [];
+
+  for (const link of issuelinks) {
+    const inwardType = (link?.type?.inward || '').toLowerCase();
+    const outwardType = (link?.type?.outward || '').toLowerCase();
+
+    if (link.inwardIssue) {
+      const target = link.inwardIssue;
+      const done = isStatusDone(target.fields?.status);
+      const item = {
+        key: target.key,
+        url: base ? `${base}/browse/${target.key}` : '',
+        summary: target.fields?.summary || '',
+        status: target.fields?.status?.name || 'Unknown',
+        priority: target.fields?.priority?.name || 'Medium',
+        relation: link.type?.inward || 'relates to',
+        done,
+      };
+      if (inwardType.includes('block') || inwardType.includes('depend')) {
+        if (done) resolvedBlockers.push(item);
+        else openBlockers.push(item);
+      } else {
+        linkedRelated.push(item);
+      }
+    }
+
+    if (link.outwardIssue) {
+      const target = link.outwardIssue;
+      const done = isStatusDone(target.fields?.status);
+      const item = {
+        key: target.key,
+        url: base ? `${base}/browse/${target.key}` : '',
+        summary: target.fields?.summary || '',
+        status: target.fields?.status?.name || 'Unknown',
+        priority: target.fields?.priority?.name || 'Medium',
+        relation: link.type?.outward || 'relates to',
+        done,
+      };
+      if (outwardType.includes('is blocked by') || outwardType.includes('depends on')) {
+        if (done) resolvedBlockers.push(item);
+        else openBlockers.push(item);
+      } else {
+        linkedRelated.push(item);
+      }
+    }
+  }
+
+  const openSubtasks = [];
+  for (const st of subtasks) {
+    if (!isStatusDone(st.fields?.status)) {
+      openSubtasks.push({
+        key: st.key,
+        url: base ? `${base}/browse/${st.key}` : '',
+        summary: st.fields?.summary || '',
+        status: st.fields?.status?.name || 'Open',
+      });
+    }
+  }
+
+  const maxPoints = 30;
+  let score = maxPoints;
+  score -= openBlockers.length * 16;
+  score -= openSubtasks.length * 5;
+  score = Math.max(0, score);
+
+  let status = 'PASS';
+  if (openBlockers.length > 0) status = 'FAIL';
+  else if (openSubtasks.length > 0) status = 'WARN';
+
+  const summary =
+    openBlockers.length > 0
+      ? `${openBlockers.length} open blocker(s): ${openBlockers.map((b) => `${b.key} (${b.status})`).join(', ')}`
+      : openSubtasks.length > 0
+      ? `0 blockers, but ${openSubtasks.length} open subtask(s) remain`
+      : resolvedBlockers.length > 0
+      ? `All ${resolvedBlockers.length} blocker(s) resolved and 0 open subtasks`
+      : 'No open blockers or unfinished subtasks';
+
+  return {
+    id: 'blockers',
+    name: 'Dependencies & Blockers',
+    maxPoints,
+    score,
+    status,
+    hardBlock: openBlockers.length > 0,
+    summary,
+    details: {
+      openBlockers,
+      resolvedBlockers,
+      openSubtasks,
+      linkedRelatedCount: linkedRelated.length,
+    },
+  };
+}
+
+/**
+ * Evaluates Gate 2: Confluence ADR & Spec Alignment Gate (weight: 25 points).
+ * Calibrated so an active severe ADR risk (5/25 FAIL) scores strictly lower
+ * than having no spec yet (15/25 WARN).
+ */
+function evaluateAdrGate(analyzedPages) {
+  const maxPoints = 25;
+  const specPages = analyzedPages.filter(
+    (p) =>
+      (p.kind === 'adr' || p.kind === 'doc') &&
+      !String(p.title || '').toLowerCase().startsWith('shipgate readiness brief')
+  );
+
+  if (specPages.length === 0) {
+    return {
+      id: 'adr_alignment',
+      name: 'Confluence ADR & Spec Alignment',
+      maxPoints,
+      score: 15,
+      status: 'WARN',
+      hardBlock: false,
+      summary: 'No linked Confluence ADR, RFC, or spec found for this issue/component',
+      details: {
+        matchedPages: [],
+        pagesWithOpenRisks: [],
+        stalePages: [],
+      },
+    };
+  }
+
+  const pagesWithOpenRisks = specPages.filter((p) => p.unresolvedCount > 0);
+  const severePages = pagesWithOpenRisks.filter((p) => p.hasSevereMarker);
+  const nonSevereRiskPages = pagesWithOpenRisks.filter((p) => !p.hasSevereMarker);
+  const stalePages = specPages.filter((p) => p.isStale);
+
+  let score = maxPoints;
+  // Severe markers (SECURITY REVIEW PENDING, OPEN QUESTION, DECISION NEEDED) heavily penalize (25 -> 5)
+  score -= severePages.length * 20;
+  score -= nonSevereRiskPages.length * 8;
+  score -= stalePages.length * 4;
+  score = Math.max(0, score);
+
+  let status = 'PASS';
+  if (severePages.length > 0) status = 'FAIL';
+  else if (nonSevereRiskPages.length > 0 || stalePages.length > 0) status = 'WARN';
+
+  const summary =
+    pagesWithOpenRisks.length > 0
+      ? `${pagesWithOpenRisks.length} Confluence doc(s) with unresolved markers (${pagesWithOpenRisks
+          .map(
+            (p) =>
+              `${p.title} [${p.matchSource}]: ${p.unresolvedMarkers.map((m) => m.marker).join('/')}`
+          )
+          .join('; ')})`
+      : stalePages.length > 0
+      ? `${specPages.length} spec(s) matched, but ${stalePages.length} stale (>90d)`
+      : `${specPages.length} aligned Confluence spec/ADR page(s) (${specPages
+          .map((p) => `${p.title} [${p.matchSource}]`)
+          .join(', ')})`;
+
+  return {
+    id: 'adr_alignment',
+    name: 'Confluence ADR & Spec Alignment',
+    maxPoints,
+    score,
+    status,
+    hardBlock: false,
+    summary,
+    details: {
+      matchedPages: specPages,
+      pagesWithOpenRisks,
+      stalePages,
+    },
+  };
+}
+
+/**
+ * Evaluates Gate 3: Incident & Regression Memory Gate (weight: 15 points).
+ */
+function evaluateIncidentGate(analyzedPages, relatedBugs = [], siteUrl = '') {
+  const maxPoints = 15;
+  const base = siteUrl ? siteUrl.replace(/\/$/, '') : '';
+  const postmortems = analyzedPages.filter((p) => p.kind === 'postmortem');
+  const openHighBugs = relatedBugs.filter(
+    (b) =>
+      !isStatusDone(b.fields?.status) &&
+      ['highest', 'high', 'critical', 'blocker'].includes(
+        String(b.fields?.priority?.name || '').toLowerCase()
+      )
+  );
+
+  let score = maxPoints;
+  if (openHighBugs.length > 0) {
+    const bugPenalty = openHighBugs.reduce((acc, b) => {
+      const p = String(b.fields?.priority?.name || '').toLowerCase();
+      return acc + (['highest', 'critical', 'blocker'].includes(p) ? 12 : 7);
+    }, 0);
+    score -= Math.min(15, bugPenalty);
+  }
+  if (postmortems.some((p) => p.unresolvedCount > 0)) score -= 5;
+  else if (postmortems.length > 0) score -= 2;
+  score = Math.max(0, score);
+
+  let status = 'PASS';
+  if (openHighBugs.length > 0) status = 'FAIL';
+  else if (postmortems.length > 0) status = 'WARN';
+
+  const summary =
+    openHighBugs.length > 0
+      ? `${openHighBugs.length} open high-priority bug(s) on same component/labels (${openHighBugs
+          .map((b) => b.key)
+          .join(', ')})`
+      : postmortems.length > 0
+      ? `${postmortems.length} historical postmortem(s) matched (${postmortems
+          .map((p) => `${p.title} [${p.matchSource}]`)
+          .join(', ')}) — verify regression checklist`
+      : 'No open high-priority regressions or unresolved postmortems matched';
+
+  return {
+    id: 'incident_memory',
+    name: 'Incident & Regression Memory',
+    maxPoints,
+    score,
+    status,
+    hardBlock: false,
+    summary,
+    details: {
+      postmortems,
+      openHighBugs: openHighBugs.map((b) => ({
+        key: b.key,
+        url: base ? `${base}/browse/${b.key}` : '',
+        summary: b.fields?.summary || '',
+        priority: b.fields?.priority?.name || 'High',
+        status: b.fields?.status?.name || 'Open',
+      })),
+    },
+  };
+}
+
+/**
+ * Evaluates Gate 4: Ownership & Verification Gate (weight: 15 points).
+ */
+function evaluateOwnershipGate(issue) {
+  const maxPoints = 15;
+  const fields = issue?.fields || {};
+  const hasAssignee = Boolean(fields.assignee?.displayName || fields.assignee?.accountId);
+  const descText = extractAdfText(fields.description);
+  const hasRichDescription = descText.length >= 40;
+  const hasAcceptanceCriteria = ACCEPTANCE_PATTERNS.some((p) => p.test(descText));
+
+  const comments = fields.comment?.comments || [];
+  const hasSignOffComment = comments.some((c) => isPositiveSignOffComment(extractAdfText(c.body)));
+
+  let score = 0;
+  if (hasAssignee) score += 5;
+  if (hasRichDescription) score += 3;
+  if (hasAcceptanceCriteria) score += 4;
+  if (hasSignOffComment) score += 3;
+
+  const missing = [];
+  if (!hasAssignee) missing.push('unassigned');
+  if (!hasRichDescription) missing.push('sparse description');
+  if (!hasAcceptanceCriteria) missing.push('no acceptance/rollout criteria');
+  if (!hasSignOffComment) missing.push('no positive review/QA sign-off comment');
+
+  let status = 'PASS';
+  if (!hasAssignee) status = 'FAIL';
+  else if (missing.length > 0) status = 'WARN';
+
+  const summary =
+    missing.length === 0
+      ? `Owned by ${fields.assignee.displayName} with acceptance criteria and positive review sign-off`
+      : `Owner: ${fields.assignee?.displayName || 'Unassigned'} — missing: ${missing.join(', ')}`;
+
+  return {
+    id: 'ownership_verification',
+    name: 'Ownership & Verification',
+    maxPoints,
+    score,
+    status,
+    hardBlock: false,
+    summary,
+    details: {
+      assignee: fields.assignee?.displayName || null,
+      hasRichDescription,
+      hasAcceptanceCriteria,
+      hasSignOffComment,
+      missing,
+    },
+  };
+}
+
+/**
+ * Evaluates Gate 5: Teamwork Graph & Governance Decision Ledger (weight: 15 points).
+ * Enforces:
+ * - State-fingerprint binding: WAIVE/APPROVE becomes STALE if risk posture changed.
+ * - Human-in-the-loop governance: PROPOSED_* decisions from external MCP agents
+ *   cannot bypass a BLOCK until confirmed by a human approver in Jira.
+ */
+function evaluateGraphAndDecisionGate(teamworkGraph, latestDecision, currentFingerprint) {
+  const maxPoints = 15;
+  let score = 10;
+
+  const twgConnected = Boolean(teamworkGraph?.connected);
+  const twgIssueEdges = Number(teamworkGraph?.issueEdgeCount || 0);
+  const twgNodeCount = Number(teamworkGraph?.nodeCount || 0);
+
+  if (twgConnected) {
+    score += twgIssueEdges > 0 ? 3 : 2;
+  }
+
+  let decisionNote = 'No formal ship decision recorded yet';
+  let status = 'PASS';
+  let forceBlock = false;
+  let waiverActive = false;
+  let decisionStale = false;
+  let pendingProposal = null;
+
+  if (latestDecision) {
+    const dec = String(latestDecision.decision || '').toUpperCase();
+    const isProposed = dec.startsWith('PROPOSED_');
+    const matchesFingerprint =
+      !latestDecision.stateFingerprint || latestDecision.stateFingerprint === currentFingerprint;
+
+    if (isProposed) {
+      pendingProposal = latestDecision;
+      status = 'WARN';
+      decisionNote = `Pending human confirmation: ${dec} proposed via ${latestDecision.source || 'MCP'} by ${latestDecision.actor || 'agent'} ("${latestDecision.rationale}")`;
+    } else if (dec === 'BLOCK') {
+      score = 0;
+      forceBlock = true;
+      status = 'FAIL';
+      decisionNote = `Explicitly BLOCKED by ${latestDecision.actor || 'team'}: ${latestDecision.rationale}`;
+    } else if (!matchesFingerprint && (dec === 'APPROVE' || dec === 'WAIVE')) {
+      decisionStale = true;
+      status = 'WARN';
+      score = Math.max(0, score - 2);
+      decisionNote = `STALE ${dec} invalidated (risks changed since ${latestDecision.recordedAt || 'prior review'}; re-approval required)`;
+    } else if (dec === 'APPROVE') {
+      score = maxPoints;
+      decisionNote = `Confirmed APPROVE by ${latestDecision.actor || 'team'} (${latestDecision.rationale})`;
+    } else if (dec === 'WAIVE') {
+      score = Math.min(maxPoints, score + 2);
+      waiverActive = true;
+      status = 'WARN';
+      decisionNote = `Confirmed WAIVE (bound to ${currentFingerprint}) by ${latestDecision.actor || 'team'}: ${latestDecision.rationale}`;
+    }
+  } else if (!twgConnected) {
+    status = 'WARN';
+  }
+
+  const twgText = twgConnected
+    ? `Teamwork Graph live (${twgNodeCount} org node(s), ${twgIssueEdges} issue-linked)`
+    : `Teamwork Graph fallback (${teamworkGraph?.diagnostic || 'no graph edges yet'})`;
+
+  return {
+    id: 'graph_decision_ledger',
+    name: 'Teamwork Graph & Governance Ledger',
+    maxPoints,
+    score: Math.max(0, Math.min(maxPoints, score)),
+    status,
+    hardBlock: forceBlock,
+    waiverActive,
+    decisionStale,
+    pendingProposal,
+    summary: `${twgText} | ${decisionNote}`,
+    details: {
+      teamworkGraph: {
+        connected: twgConnected,
+        nodeCount: twgNodeCount,
+        issueEdgeCount: twgIssueEdges,
+        source: teamworkGraph?.source || 'none',
+        diagnostic: teamworkGraph?.diagnostic || '',
+        nodes: (teamworkGraph?.nodes || []).slice(0, 8),
+      },
+      latestDecision: latestDecision || null,
+      stateFingerprint: currentFingerprint,
+      decisionStale,
+      pendingProposal,
+    },
+  };
+}
+
+/**
+ * Full 5-gate deterministic readiness evaluation for a single Jira issue.
+ */
+export function evaluateIssueContext({
+  issue,
+  confluencePages = [],
+  relatedBugs = [],
+  teamworkGraph = {},
+  latestDecision = null,
+  previousSnapshot = null,
+  siteUrl = '',
+  nowMs = Date.now(),
+}) {
+  const issueKey = issue?.key || 'UNKNOWN';
+  const base = siteUrl ? siteUrl.replace(/\/$/, '') : '';
+  const analyzedPages = confluencePages.map((p) => analyzeConfluencePage(p, nowMs, issueKey));
+
+  const g1 = evaluateBlockerGate(issue, base);
+  const g2 = evaluateAdrGate(analyzedPages);
+  const g3 = evaluateIncidentGate(analyzedPages, relatedBugs, base);
+  const g4 = evaluateOwnershipGate(issue);
+
+  const stateFingerprint = computeStateFingerprint({
+    openBlockerKeys: g1.details.openBlockers.map((b) => b.key),
+    adrRiskTokens: g2.details.pagesWithOpenRisks.flatMap((p) =>
+      p.unresolvedMarkers.map((m) => `${p.id}:${m.marker}`)
+    ),
+    openHighBugKeys: g3.details.openHighBugs.map((b) => b.key),
+  });
+
+  const g5 = evaluateGraphAndDecisionGate(teamworkGraph, latestDecision, stateFingerprint);
+
+  const gates = [g1, g2, g3, g4, g5];
+  const score = gates.reduce((sum, g) => sum + g.score, 0);
+
+  let verdict = 'SHIP';
+  if (g5.hardBlock) {
+    verdict = 'BLOCK';
+  } else if (g1.hardBlock && !g5.waiverActive) {
+    verdict = 'BLOCK';
+  } else if (score < 60 && !g5.waiverActive) {
+    verdict = 'BLOCK';
+  } else if (score < 82 || g5.waiverActive || g5.decisionStale || gates.some((g) => g.status === 'FAIL')) {
+    verdict = 'CAUTION';
+  }
+
+  const recommendations = [];
+  if (g5.decisionStale) {
+    recommendations.push(
+      'Prior approval/waiver was automatically invalidated because blockers or ADR risks changed — human re-approval required.'
+    );
+  }
+  if (g5.pendingProposal) {
+    recommendations.push(
+      `Confirm or reject pending ${g5.pendingProposal.decision} proposal in the ShipGate panel.`
+    );
+  }
+  if (g1.details.openBlockers.length > 0) {
+    recommendations.push(
+      `Resolve open blocker(s): ${g1.details.openBlockers.map((b) => b.key).join(', ')} before shipping.`
+    );
+  }
+  if (g1.details.openSubtasks.length > 0) {
+    recommendations.push(
+      `Complete ${g1.details.openSubtasks.length} remaining subtask(s): ${g1.details.openSubtasks
+        .map((s) => s.key)
+        .join(', ')}.`
+    );
+  }
+  if (g2.details.pagesWithOpenRisks.length > 0) {
+    recommendations.push(
+      `Close unresolved ADR/spec risk markers in: ${g2.details.pagesWithOpenRisks
+        .map((p) => p.title)
+        .join(', ')}.`
+    );
+  } else if (g2.details.matchedPages.length === 0) {
+    recommendations.push(
+      'Link or publish a Confluence ADR / Readiness Brief to preserve architectural context.'
+    );
+  }
+  if (g3.details.openHighBugs.length > 0) {
+    recommendations.push(
+      `Triage open high-priority regression(s): ${g3.details.openHighBugs
+        .map((b) => b.key)
+        .join(', ')}.`
+    );
+  }
+  if (g3.details.postmortems.length > 0) {
+    recommendations.push(
+      `Verify mitigation checklist from past postmortem(s): ${g3.details.postmortems
+        .map((p) => p.title)
+        .join(', ')}.`
+    );
+  }
+  if (g4.details.missing.length > 0) {
+    recommendations.push(`Complete ownership/verification gaps: ${g4.details.missing.join(', ')}.`);
+  }
+  if (recommendations.length === 0) {
+    recommendations.push('All 5 ShipGate context gates passed. Ready to ship with confidence.');
+  }
+
+  const labelForVerdict =
+    verdict === 'SHIP'
+      ? 'shipgate-ready'
+      : verdict === 'CAUTION'
+      ? 'shipgate-caution'
+      : 'shipgate-blocked';
+
+  let lastTransition = previousSnapshot?.lastTransition || null;
+  if (previousSnapshot?.verdict && previousSnapshot.verdict !== verdict) {
+    lastTransition = {
+      from: previousSnapshot.verdict,
+      to: verdict,
+      fromScore: previousSnapshot.score,
+      toScore: score,
+      changedAt: new Date(nowMs).toISOString(),
+    };
+  }
+
+  const evidenceLinks = [
+    ...g1.details.openBlockers.map((b) => ({
+      kind: 'Blocker',
+      label: `${b.key}: ${b.summary}`,
+      url: b.url,
+      provenance: 'Jira Issue Link',
+    })),
+    ...g2.details.matchedPages.map((p) => ({
+      kind: p.kind === 'adr' ? 'ADR/Spec' : 'Confluence',
+      label: p.title,
+      url: p.url,
+      provenance: p.matchSource,
+    })),
+    ...g3.details.postmortems.map((p) => ({
+      kind: 'Postmortem',
+      label: p.title,
+      url: p.url,
+      provenance: p.matchSource,
+    })),
+    ...g3.details.openHighBugs.map((b) => ({
+      kind: 'Regression Bug',
+      label: `${b.key}: ${b.summary}`,
+      url: b.url,
+      provenance: 'Jira Component/Label',
+    })),
+  ];
+
+  return {
+    issueKey,
+    issueUrl: base ? `${base}/browse/${issueKey}` : '',
+    summary: issue?.fields?.summary || '',
+    issueStatus: issue?.fields?.status?.name || 'Unknown',
+    priority: issue?.fields?.priority?.name || 'Medium',
+    assignee: issue?.fields?.assignee?.displayName || 'Unassigned',
+    projectKey: issue?.fields?.project?.key || issueKey.split('-')[0] || '',
+    evaluatedAt: new Date(nowMs).toISOString(),
+    score,
+    verdict,
+    recommendedLabel: labelForVerdict,
+    stateFingerprint,
+    lastTransition,
+    pendingProposal: g5.pendingProposal,
+    decisionStale: g5.decisionStale,
+    keywordsUsed: extractIssueKeywords(issue),
+    evidenceLinks,
+    gates,
+    recommendations,
+    contextSummary: {
+      openBlockersCount: g1.details.openBlockers.length,
+      openSubtasksCount: g1.details.openSubtasks.length,
+      confluenceSpecsCount: g2.details.matchedPages.length,
+      adrOpenRisksCount: g2.details.pagesWithOpenRisks.length,
+      postmortemsCount: g3.details.postmortems.length,
+      openHighBugsCount: g3.details.openHighBugs.length,
+      teamworkGraphConnected: g5.details.teamworkGraph.connected,
+      teamworkGraphNodes: g5.details.teamworkGraph.nodeCount,
+      teamworkGraphIssueEdges: g5.details.teamworkGraph.issueEdgeCount,
+    },
+  };
+}
+
+/**
+ * Generates clean Confluence Storage XHTML for a Release Readiness Brief page.
+ */
+export function buildConfluenceBriefHtml(report) {
+  const esc = (v) =>
+    String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const rows = report.gates
+    .map(
+      (g) =>
+        `<tr><td><strong>${esc(g.name)}</strong></td><td>${esc(g.status)}</td><td>${g.score} / ${g.maxPoints}</td><td>${esc(g.summary)}</td></tr>`
+    )
+    .join('');
+
+  const recs = report.recommendations.map((r) => `<li>${esc(r)}</li>`).join('');
+
+  return [
+    `<h1>ShipGate Release Readiness Brief — ${esc(report.issueKey)}</h1>`,
+    `<p><strong>Issue:</strong> ${esc(report.issueKey)} — ${esc(report.summary)}<br/>` +
+      `<strong>Readiness Score:</strong> ${report.score} / 100 | <strong>Verdict:</strong> ${esc(report.verdict)} | <strong>State Fingerprint:</strong> <code>${esc(report.stateFingerprint)}</code><br/>` +
+      `<strong>Owner:</strong> ${esc(report.assignee)} | <strong>Evaluated At:</strong> ${esc(report.evaluatedAt)}</p>`,
+    `<h2>5-Gate Context Audit</h2>`,
+    `<table><tbody><tr><th>Gate</th><th>Status</th><th>Score</th><th>Verified Evidence</th></tr>${rows}</tbody></table>`,
+    `<h2>Actionable Recommendations</h2>`,
+    `<ul>${recs}</ul>`,
+    `<p><em>Canonical Readiness Brief maintained by ShipGate (Atlassian Forge + Rovo + Teamwork Graph + Atlassian MCP).</em></p>`,
+  ].join('');
+}
+
+/**
+ * Builds an Atlassian Document Format (ADF) comment for Jira issue audit sync.
+ */
+export function buildJiraCommentAdf(report, extraNote = '') {
+  const lines = [
+    `ShipGate Readiness Audit — ${report.verdict} (${report.score}/100 · ${report.stateFingerprint})`,
+    ...report.gates.map((g) => `• [${g.status}] ${g.name} (${g.score}/${g.maxPoints}): ${g.summary}`),
+    ...(report.recommendations.length > 0
+      ? [`Next steps: ${report.recommendations.join(' ')}`]
+      : []),
+  ];
+  if (extraNote) lines.push(extraNote);
+
+  return {
+    type: 'doc',
+    version: 1,
+    content: lines.map((text, idx) => ({
+      type: 'paragraph',
+      content: [
+        {
+          type: 'text',
+          text,
+          ...(idx === 0 ? { marks: [{ type: 'strong' }] } : {}),
+        },
+      ],
+    })),
+  };
+}

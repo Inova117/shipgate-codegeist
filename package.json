@@ -1,0 +1,18 @@
+{
+  "name": "codegeist-shipgate",
+  "version": "1.0.0",
+  "description": "ShipGate — Context-Aware Release & Decision Readiness Engine for Jira, Confluence, Rovo, Teamwork Graph, and Atlassian MCP",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "lint": "forge lint"
+  },
+  "dependencies": {
+    "@forge/api": "^8.5.1",
+    "@forge/bridge": "^7.4.0",
+    "@forge/kvs": "^2.1.3",
+    "@forge/react": "^12.6.0",
+    "@forge/resolver": "^2.0.2",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {}
+}
