@@ -29,7 +29,7 @@ Software teams — and increasingly **external AI coding agents (Claude Code, Cu
 | `jira:issuePanel` | `shipgate-issue-panel` | Live 5-gate readiness audit panel inside every Jira issue with clickable evidence & provenance links, verdict drift alerts, canonical Confluence Brief updater, and permission-checked Decision/Waiver modal |
 | `jira:projectPage` | `shipgate-project-dashboard` | **ShipGate Control Tower** — scans active (`statusCategory != Done`) Jira issues using the exact same shared 5-gate engine, BarChart distribution, Append-Only Decision Ledger, Owner Work Graph/MCP telemetry, and **Idempotent One-Click Judge Seeder** |
 | `rovo:agent` | `shipgate-guardian` | **ShipGate Guardian** — conversational Rovo Agent backed by 4 live Forge Actions and reusable Skill |
-| `rovo:skill` | `shipgate-readiness` | Reusable Rovo Skill ([skills/shipgate-readiness/SKILL.md](skills/shipgate-readiness/SKILL.md)) callable by any Rovo Agent |
+| `rovo:skill` | `shipgate-readiness-skill` | Reusable Rovo Skill ([skills/shipgate-readiness/SKILL.md](skills/shipgate-readiness/SKILL.md)) callable by any Rovo Agent |
 | `rovo:mcp` | `shipgate-mcp` | **ShipGate Context MCP** — exposes all 4 governance-enforced tools over Atlassian's native MCP server, paired with open-source [SKILL.md](SKILL.md) for external coding agents |
 | `action` (×4) | `evaluate-issue-readiness`, `scan-project-release`, `publish-readiness-brief`, `record-ship-decision` | Shared tools across Rovo Agent, Rovo Skill, and Atlassian MCP |
 | `trigger` | `shipgate-issue-updated` | Real-time `avi:jira:updated:issue` listener that detects verdict drift (`CAUTION → BLOCK`), persists transitions in KVS, and loop-safely syncs `shipgate-*` labels |
@@ -54,8 +54,8 @@ Software teams — and increasingly **external AI coding agents (Claude Code, Cu
 ### Option B — Via Forge CLI (From Source)
 ```bash
 npm install
-npm test          # 21/21 automated unit & governance tests
-forge lint        # 0 errors
+npm test          # 24/24 automated unit & governance tests
+forge lint        # No issues found (0 errors, 0 warnings)
 forge deploy --non-interactive -e production
 forge install --non-interactive --site <your-site>.atlassian.net --product jira -e production
 forge install --non-interactive --site <your-site>.atlassian.net --product confluence -e production
