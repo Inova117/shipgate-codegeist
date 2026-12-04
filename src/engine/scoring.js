@@ -1109,3 +1109,38 @@ export function buildJiraCommentAdf(report, extraNote = '') {
     })),
   };
 }
+
+function pickNewestGovernanceRecord(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  const aMs = Date.parse(a.recordedAt || '') || 0;
+  const bMs = Date.parse(b.recordedAt || '') || 0;
+  return bMs > aMs ? b : a;
+}
+
+/**
+ * Reconciles Forge KVS governance state with the Jira Issue Property mirror so
+ * external Atlassian MCP proposals (rovo:mcp) and Jira UI confirmations stay in sync
+ * even when Forge partitions KVS across multi-product installations.
+ */
+export function mergeGovernanceState(kvsDecision, kvsProposal, mirroredState = null) {
+  const latestDecision = pickNewestGovernanceRecord(
+    kvsDecision || null,
+    mirroredState?.latestDecision || null
+  );
+  const rawProposal = pickNewestGovernanceRecord(
+    kvsProposal || null,
+    mirroredState?.pendingProposal || null
+  );
+
+  let pendingProposal = rawProposal;
+  if (latestDecision && rawProposal) {
+    const decMs = Date.parse(latestDecision.recordedAt || '') || 0;
+    const propMs = Date.parse(rawProposal.recordedAt || '') || 0;
+    if (decMs >= propMs) {
+      pendingProposal = null;
+    }
+  }
+
+  return { latestDecision, pendingProposal };
+}

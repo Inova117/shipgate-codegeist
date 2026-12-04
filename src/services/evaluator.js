@@ -10,6 +10,7 @@ import {
   evaluateIssueContext,
   extractIssueKeywords,
   getBaseVerdict,
+  mergeGovernanceState,
 } from '../engine/scoring.js';
 import {
   checkProjectApproverPermission,
@@ -19,6 +20,7 @@ import {
   createJiraRemoteLink,
   fetchConfluencePageById,
   fetchCurrentUser,
+  fetchJiraGovernanceState,
   fetchJiraIssue,
   fetchLinkedConfluencePages,
   fetchRelatedBugs,
@@ -26,6 +28,7 @@ import {
   listConfluenceSpaces,
   postJiraComment,
   queryTeamworkGraphContext,
+  saveJiraGovernanceState,
   searchConfluencePages,
   searchJiraIssues,
   syncJiraVerdictLabel,
@@ -91,15 +94,29 @@ export async function evaluateIssueEndToEnd(
   ]);
   const keywords = extractIssueKeywords(issue);
 
-  const [directPages, cqlPages, relatedBugs, latestDecision, pendingProposal, previousSnapshot] =
-    await Promise.all([
-      fetchLinkedConfluencePages(cleanKey, { useAppAuth, siteUrl }),
-      searchConfluencePages(keywords, { useAppAuth, siteUrl }),
-      fetchRelatedBugs(issue, { useAppAuth }),
-      getLatestDecision(cleanKey),
-      getPendingProposal(cleanKey),
-      getSnapshot(cleanKey),
-    ]);
+  const [
+    directPages,
+    cqlPages,
+    relatedBugs,
+    kvsDecision,
+    kvsProposal,
+    mirroredGov,
+    previousSnapshot,
+  ] = await Promise.all([
+    fetchLinkedConfluencePages(cleanKey, { useAppAuth, siteUrl }),
+    searchConfluencePages(keywords, { useAppAuth, siteUrl }),
+    fetchRelatedBugs(issue, { useAppAuth }),
+    getLatestDecision(cleanKey),
+    getPendingProposal(cleanKey),
+    fetchJiraGovernanceState(cleanKey, { useAppAuth }),
+    getSnapshot(cleanKey),
+  ]);
+
+  const { latestDecision, pendingProposal } = mergeGovernanceState(
+    kvsDecision,
+    kvsProposal,
+    mirroredGov
+  );
 
   const teamworkGraph = await queryTeamworkGraphContext({ useAppAuth, issue });
 
@@ -349,6 +366,20 @@ export async function recordShipDecisionEndToEnd({
     source,
     stateFingerprint: currentReport.stateFingerprint,
   });
+
+  // Mirror governance state onto the Jira issue property so external MCP (rovo:mcp)
+  // and Jira UI stay in sync across Forge's per-product KVS partitions
+  const existingMirror = await fetchJiraGovernanceState(cleanKey);
+  const nextMirror = String(entry.decision || '').startsWith('PROPOSED_')
+    ? {
+        latestDecision: existingMirror?.latestDecision || currentReport.latestDecision || null,
+        pendingProposal: entry,
+      }
+    : {
+        latestDecision: entry,
+        pendingProposal: null,
+      };
+  await saveJiraGovernanceState(cleanKey, nextMirror);
 
   const updatedReport = await evaluateIssueEndToEnd(cleanKey);
   await postJiraComment(

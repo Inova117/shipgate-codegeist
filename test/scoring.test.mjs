@@ -12,6 +12,7 @@ import {
   getBaseVerdict,
   isPositiveSignOffComment,
   isStatusDone,
+  mergeGovernanceState,
   normalizeTeamworkGraphEdges,
   stripHtml,
   OWNER_WORKLOAD_LIMITS,
@@ -780,5 +781,41 @@ describe('ShipGate Formatters (Confluence Brief & Jira ADF)', () => {
     assert.equal(adf.version, 1);
     assert.ok(adf.content[0].content[0].text.includes(report.stateFingerprint));
     assert.equal(adf.content[adf.content.length - 1].content[0].text, 'Brief updated (v2).');
+  });
+});
+
+describe('ShipGate Cross-Installation Governance Sync', () => {
+  it('surfaces a mirrored MCP PROPOSED_WAIVE when Jira KVS has no local proposal', () => {
+    const proposal = {
+      decision: 'PROPOSED_WAIVE',
+      source: 'mcp',
+      rationale: 'Canary rollout',
+      recordedAt: '2026-12-04T17:16:35.000Z',
+    };
+    const merged = mergeGovernanceState(null, null, {
+      latestDecision: null,
+      pendingProposal: proposal,
+    });
+    assert.equal(merged.latestDecision, null);
+    assert.equal(merged.pendingProposal?.decision, 'PROPOSED_WAIVE');
+  });
+
+  it('clears an older MCP proposal once a newer confirmed human decision exists', () => {
+    const olderProposal = {
+      decision: 'PROPOSED_WAIVE',
+      source: 'mcp',
+      recordedAt: '2026-12-04T17:16:35.000Z',
+    };
+    const humanConfirm = {
+      decision: 'WAIVE',
+      source: 'ui',
+      recordedAt: '2026-12-04T17:18:00.000Z',
+    };
+    const merged = mergeGovernanceState(humanConfirm, null, {
+      latestDecision: null,
+      pendingProposal: olderProposal,
+    });
+    assert.equal(merged.latestDecision?.decision, 'WAIVE');
+    assert.equal(merged.pendingProposal, null);
   });
 });

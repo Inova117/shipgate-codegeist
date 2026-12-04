@@ -711,3 +711,45 @@ export async function createJiraBlockLink(blockerKey, blockedKey) {
   }
   return res.ok;
 }
+
+const GOVERNANCE_PROPERTY_KEY = 'shipgate-governance';
+
+/**
+ * Reads mirrored governance state (latest human decision + pending MCP proposal)
+ * from the Jira issue property so multi-product Forge installations (Jira UI + rovo:mcp)
+ * share governance state consistently.
+ */
+export async function fetchJiraGovernanceState(issueKey, { useAppAuth = false } = {}) {
+  try {
+    const client = getClient(useAppAuth);
+    const res = await client.requestJira(
+      route`/rest/api/3/issue/${issueKey}/properties/${GOVERNANCE_PROPERTY_KEY}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (!res.ok) return null;
+    const data = await safeJson(res);
+    return data?.value && typeof data.value === 'object' ? data.value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mirrors governance state onto the Jira issue property (uses existing write:jira-work scope).
+ */
+export async function saveJiraGovernanceState(issueKey, state, { useAppAuth = false } = {}) {
+  try {
+    const client = getClient(useAppAuth);
+    const res = await client.requestJira(
+      route`/rest/api/3/issue/${issueKey}/properties/${GOVERNANCE_PROPERTY_KEY}`,
+      {
+        method: 'PUT',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify(state || {}),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
