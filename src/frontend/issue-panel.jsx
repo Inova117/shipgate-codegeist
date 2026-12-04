@@ -44,6 +44,22 @@ function gateAppearance(status) {
   return 'removed';
 }
 
+// Short Teamwork Graph labels; the full explanation lives in the Gate 5 evidence column
+function graphTagText(report) {
+  const workload = report.gates?.[4]?.details?.workload;
+  if (workload?.evaluated) {
+    return `Owner load: ${workload.openCount} open, ${workload.inProgressCount} in progress`;
+  }
+  return report.contextSummary.teamworkGraphConnected
+    ? `Owner Work Graph: ${report.contextSummary.teamworkGraphNodes} items`
+    : 'Owner Work Graph: not scored';
+}
+
+function graphTagColor(report) {
+  if (report.ownerWorkloadAdjustment < 0) return 'yellow';
+  return report.contextSummary.teamworkGraphConnected ? 'teal' : 'grey';
+}
+
 const DECISION_OPTIONS = [
   { label: 'APPROVE — Cleared to Ship (Approver Only)', value: 'APPROVE' },
   { label: 'WAIVE — Ship with Documented Risk Waiver (Bound to State)', value: 'WAIVE' },
@@ -323,14 +339,7 @@ const App = () => {
               <Tag text={`Confluence Specs: ${report.contextSummary.confluenceSpecsCount}`} color="blue" />
               <Tag text={`ADR Open Risks: ${report.contextSummary.adrOpenRisksCount}`} color={report.contextSummary.adrOpenRisksCount > 0 ? 'yellow' : 'green'} />
               <Tag text={`Postmortems: ${report.contextSummary.postmortemsCount}`} color={report.contextSummary.postmortemsCount > 0 ? 'purple' : 'grey'} />
-              <Tag
-                text={
-                  report.contextSummary.teamworkGraphConnected
-                    ? `Owner Work Graph: ${report.contextSummary.teamworkGraphNodes} assigned edges`
-                    : `Owner Work Graph: ${report.gates?.[4]?.details?.teamworkGraph?.diagnostic || '0 edges'}`
-                }
-                color={report.contextSummary.teamworkGraphConnected ? 'teal' : 'grey'}
-              />
+              <Tag text={graphTagText(report)} color={graphTagColor(report)} />
             </TagGroup>
 
             <DynamicTable head={gateHead} rows={gateRows} />

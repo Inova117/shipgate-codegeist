@@ -176,6 +176,7 @@ permissions:
     - write:page:confluence
     - read:space:confluence
     - read:graph:issue:jira
+    - read:graph:issue-status:jira
     - read:graph:page:confluence
     - read:graph:user:atlassian
     - read:graph:team:atlassian

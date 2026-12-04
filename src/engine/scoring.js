@@ -1,5 +1,5 @@
 /**
- * ShipGate Deterministic Context-Readiness Scoring Engine (v3 — Bar Raiser Hardened)
+ * ShipGate Deterministic Context-Readiness Scoring Engine
  *
  * Pure module (zero Forge runtime dependencies) so every scoring gate,
  * negation guard, fingerprint invalidation, provenance rule, and formatter
@@ -585,11 +585,122 @@ function evaluateOwnershipGate(issue) {
 }
 
 /**
+ * Gate 5 owner workload limits. The release owner is considered overloaded when live
+ * Teamwork Graph data shows at least `openItems` other unfinished Jira work items
+ * assigned to them, or at least `inProgressItems` of those in progress at the same time.
+ */
+export const OWNER_WORKLOAD_LIMITS = Object.freeze({
+  openItems: 5,
+  inProgressItems: 3,
+  penalty: 4,
+});
+
+/**
+ * Converts raw `atlassianUserAssignedJiraWorkItems` edges into flat work-item records.
+ * Every field is optional: when the graph only returns `__typename` (minimal fallback
+ * query, or a withheld scope) the record stays valid and its status is simply unknown.
+ */
+export function normalizeTeamworkGraphEdges(edges = []) {
+  return (Array.isArray(edges) ? edges : [])
+    .filter((edge) => edge?.node)
+    .map((edge) => {
+      const node = edge.node;
+      const webUrl = String(node.webUrl || '');
+      return {
+        key: String(node.key || '').toUpperCase(),
+        summary: String(node.summary || ''),
+        status: String(node.status?.name || ''),
+        statusCategory: String(node.status?.statusCategory?.key || '').toLowerCase(),
+        url: webUrl.startsWith('https://') ? webUrl : '',
+        type: String(node.__typename || 'JiraWorkItem'),
+      };
+    });
+}
+
+/**
+ * Deterministically measures the release owner's concurrent workload from Teamwork Graph.
+ * Returns `evaluated: false` (and therefore no penalty) whenever the data cannot honestly
+ * be attributed to the owner: graph unavailable (e.g. background trigger), issue
+ * unassigned, or work item statuses not returned.
+ */
+export function assessOwnerWorkload(teamworkGraph, { issueKey = '', hasAssignee = true, siteUrl = '' } = {}) {
+  const base = siteUrl ? siteUrl.replace(/\/$/, '') : '';
+  const notEvaluated = (reason) => ({
+    evaluated: false,
+    reason,
+    openCount: 0,
+    inProgressCount: 0,
+    sampledCount: 0,
+    truncated: false,
+    overloaded: false,
+    penalty: 0,
+    openItems: [],
+  });
+
+  if (!teamworkGraph?.connected) return notEvaluated('graph-unavailable');
+  if (!hasAssignee || teamworkGraph.subject === 'current-user') return notEvaluated('issue-unassigned');
+
+  const ownKey = String(issueKey || '').toUpperCase();
+  const seenKeys = new Set();
+  const withStatus = [];
+  for (const node of teamworkGraph.nodes || []) {
+    const key = String(node?.key || '').toUpperCase();
+    // The audited issue is the work being shipped, so it never counts against its owner
+    if (!key || key === ownKey || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    if (node.statusCategory || node.status) withStatus.push({ ...node, key });
+  }
+
+  const hasAnyStatus = (teamworkGraph.nodes || []).some((n) => n?.key && (n.statusCategory || n.status));
+  if (!hasAnyStatus) return notEvaluated('status-unavailable');
+
+  const open = withStatus
+    .filter((n) => !isStatusDone({ name: n.status, statusCategory: { key: n.statusCategory } }))
+    // Stable ordering (in-progress first, then by key) keeps evidence identical across runs
+    .sort(
+      (a, b) =>
+        Number(b.statusCategory === 'indeterminate') - Number(a.statusCategory === 'indeterminate') ||
+        a.key.localeCompare(b.key, 'en', { numeric: true })
+    );
+  const inProgressCount = open.filter((n) => n.statusCategory === 'indeterminate').length;
+  const overloaded =
+    open.length >= OWNER_WORKLOAD_LIMITS.openItems ||
+    inProgressCount >= OWNER_WORKLOAD_LIMITS.inProgressItems;
+
+  return {
+    evaluated: true,
+    reason: overloaded ? 'overloaded' : 'within-limits',
+    openCount: open.length,
+    inProgressCount,
+    sampledCount: withStatus.length,
+    truncated: Boolean(teamworkGraph.hasMore),
+    overloaded,
+    penalty: overloaded ? OWNER_WORKLOAD_LIMITS.penalty : 0,
+    openItems: open.slice(0, 8).map((n) => ({
+      key: n.key,
+      summary: n.summary || '',
+      status: n.status || n.statusCategory || 'Open',
+      url: base ? `${base}/browse/${n.key}` : n.url || '',
+    })),
+  };
+}
+
+/**
+ * Returns the verdict a snapshot would have without the interactive-only workload signal.
+ * The background trigger cannot query Teamwork Graph, so drift and label sync compare this.
+ */
+export function getBaseVerdict(snapshotOrReport) {
+  return snapshotOrReport?.baseVerdict || snapshotOrReport?.verdict || null;
+}
+
+/**
  * Evaluates Gate 5: Governance Decision Ledger & Owner Work Graph (weight: 15 points).
  * Enforces:
- * - Score parity between interactive Issue Panel and background Jira Trigger (TWG telemetry
- *   is surfaced without altering numeric score, preventing false trigger-vs-panel drift).
+ * - Owner workload: live Teamwork Graph data showing an overloaded release owner
+ *   subtracts a fixed penalty and raises WARN. Without that data nothing is subtracted
+ *   and the gate summary says the workload was not scored.
  * - State-fingerprint binding: WAIVE/APPROVE becomes STALE if risk posture changed.
+ *   Workload is deliberately outside the fingerprint, so it never expires a waiver.
  * - Human-in-the-loop governance: PROPOSED_* proposals from external MCP agents live in a
  *   separate slot and can NEVER overwrite or bypass a confirmed human BLOCK.
  */
@@ -597,7 +708,8 @@ function evaluateGraphAndDecisionGate(
   teamworkGraph,
   latestDecision,
   currentFingerprint,
-  pendingProposalInput = null
+  pendingProposalInput = null,
+  workloadContext = {}
 ) {
   const maxPoints = 15;
   let score = 11;
@@ -656,21 +768,46 @@ function evaluateGraphAndDecisionGate(
     }
   }
 
-  const twgText = twgConnected
-    ? `Owner work graph live (${twgNodeCount} assigned work edge(s))`
-    : `Owner work graph: ${teamworkGraph?.diagnostic || 'no edges queried'}`;
+  const workload = assessOwnerWorkload(teamworkGraph, workloadContext);
+  const ledgerScore = Math.max(0, Math.min(maxPoints, score));
+  const finalScore = Math.max(0, ledgerScore - workload.penalty);
+  if (workload.overloaded && status === 'PASS') status = 'WARN';
+
+  // `twgCounts` is safe to persist; `twgDetail` adds issue keys the current viewer may see
+  let twgCounts;
+  let twgDetail = '';
+  if (workload.evaluated) {
+    const sample = workload.truncated ? ' in the first page of results' : '';
+    twgCounts = `Teamwork Graph: owner has ${workload.openCount} other open assigned item(s)${sample}, ${workload.inProgressCount} in progress`;
+    twgCounts += workload.overloaded
+      ? ` (overload: limit is ${OWNER_WORKLOAD_LIMITS.openItems} open or ${OWNER_WORKLOAD_LIMITS.inProgressItems} in progress; ${finalScore - ledgerScore} points)`
+      : ' (within limits)';
+    if (workload.openItems.length > 0) {
+      twgDetail = `: ${workload.openItems.map((i) => `${i.key} (${i.status})`).join(', ')}`;
+    }
+  } else if (workload.reason === 'issue-unassigned' && teamworkGraph?.connected) {
+    twgCounts = 'Teamwork Graph: issue is unassigned, owner workload not scored';
+  } else if (twgConnected) {
+    twgCounts = `Teamwork Graph: ${twgNodeCount} assigned work edge(s), item status unavailable, workload not scored`;
+  } else {
+    twgCounts = `Teamwork Graph: ${teamworkGraph?.diagnostic || 'no edges queried'} Workload not scored.`;
+  }
 
   return {
     id: 'graph_decision_ledger',
     name: 'Governance Ledger & Owner Work Graph',
     maxPoints,
-    score: Math.max(0, Math.min(maxPoints, score)),
+    score: finalScore,
+    // Zero or negative: how much the live workload signal changed this gate
+    workloadAdjustment: finalScore - ledgerScore,
     status,
     hardBlock: forceBlock,
     waiverActive,
     decisionStale,
     pendingProposal,
-    summary: `${twgText} | ${decisionNote}`,
+    summary: `${twgCounts}${twgDetail} | ${decisionNote}`,
+    // Used by Jira comments and Confluence briefs, which other people can read
+    shareableSummary: `${twgCounts} | ${decisionNote}`,
     details: {
       teamworkGraph: {
         connected: twgConnected,
@@ -679,12 +816,33 @@ function evaluateGraphAndDecisionGate(
         diagnostic: teamworkGraph?.diagnostic || '',
         nodes: (teamworkGraph?.nodes || []).slice(0, 8),
       },
+      workload,
       latestDecision: confirmedDecision || null,
       stateFingerprint: currentFingerprint,
       decisionStale,
       pendingProposal,
     },
   };
+}
+
+/**
+ * Maps a numeric score plus gate states onto SHIP / CAUTION / BLOCK.
+ */
+function deriveVerdict(score, gates) {
+  const blockerGate = gates[0];
+  const governanceGate = gates[4];
+  if (governanceGate.hardBlock) return 'BLOCK';
+  if (blockerGate.hardBlock && !governanceGate.waiverActive) return 'BLOCK';
+  if (score < 60 && !governanceGate.waiverActive) return 'BLOCK';
+  if (
+    score < 82 ||
+    governanceGate.waiverActive ||
+    governanceGate.decisionStale ||
+    gates.some((g) => g.status === 'FAIL')
+  ) {
+    return 'CAUTION';
+  }
+  return 'SHIP';
 }
 
 /**
@@ -722,22 +880,18 @@ export function evaluateIssueContext({
     teamworkGraph,
     latestDecision,
     stateFingerprint,
-    pendingProposal
+    pendingProposal,
+    { issueKey, hasAssignee: Boolean(issue?.fields?.assignee), siteUrl: base }
   );
 
   const gates = [g1, g2, g3, g4, g5];
   const score = gates.reduce((sum, g) => sum + g.score, 0);
 
-  let verdict = 'SHIP';
-  if (g5.hardBlock) {
-    verdict = 'BLOCK';
-  } else if (g1.hardBlock && !g5.waiverActive) {
-    verdict = 'BLOCK';
-  } else if (score < 60 && !g5.waiverActive) {
-    verdict = 'BLOCK';
-  } else if (score < 82 || g5.waiverActive || g5.decisionStale || gates.some((g) => g.status === 'FAIL')) {
-    verdict = 'CAUTION';
-  }
+  const verdict = deriveVerdict(score, gates);
+  // The same evaluation without the workload signal: exactly what the background trigger sees
+  const baseScore = score - g5.workloadAdjustment;
+  const baseVerdict = deriveVerdict(baseScore, gates);
+  const workload = g5.details.workload;
 
   const recommendations = [];
   if (g5.decisionStale) {
@@ -787,6 +941,11 @@ export function evaluateIssueContext({
         .join(', ')}.`
     );
   }
+  if (workload.overloaded) {
+    recommendations.push(
+      `Rebalance the release owner's workload or name a backup owner: Teamwork Graph shows ${workload.openCount} other open assigned item(s), ${workload.inProgressCount} in progress.`
+    );
+  }
   if (g4.details.missing.length > 0) {
     recommendations.push(`Complete ownership/verification gaps: ${g4.details.missing.join(', ')}.`);
   }
@@ -801,13 +960,16 @@ export function evaluateIssueContext({
       ? 'shipgate-caution'
       : 'shipgate-blocked';
 
+  // Drift is tracked on the base verdict so that alternating between the interactive panel
+  // (with Teamwork Graph) and the background trigger (without it) never fakes a transition
   let lastTransition = previousSnapshot?.lastTransition || null;
-  if (previousSnapshot?.verdict && previousSnapshot.verdict !== verdict) {
+  const previousBaseVerdict = getBaseVerdict(previousSnapshot);
+  if (previousBaseVerdict && previousBaseVerdict !== baseVerdict) {
     lastTransition = {
-      from: previousSnapshot.verdict,
-      to: verdict,
-      fromScore: previousSnapshot.score,
-      toScore: score,
+      from: previousBaseVerdict,
+      to: baseVerdict,
+      fromScore: previousSnapshot.baseScore ?? previousSnapshot.score,
+      toScore: baseScore,
       changedAt: new Date(nowMs).toISOString(),
     };
   }
@@ -837,6 +999,12 @@ export function evaluateIssueContext({
       url: b.url,
       provenance: 'Jira Component/Label',
     })),
+    ...(workload.overloaded ? workload.openItems.slice(0, 5) : []).map((item) => ({
+      kind: 'Owner Workload',
+      label: item.summary ? `${item.key}: ${item.summary} (${item.status})` : `${item.key} (${item.status})`,
+      url: item.url,
+      provenance: 'Teamwork Graph',
+    })),
   ];
 
   return {
@@ -850,6 +1018,9 @@ export function evaluateIssueContext({
     evaluatedAt: new Date(nowMs).toISOString(),
     score,
     verdict,
+    baseScore,
+    baseVerdict,
+    ownerWorkloadAdjustment: g5.workloadAdjustment,
     recommendedLabel: labelForVerdict,
     stateFingerprint,
     lastTransition,
@@ -868,6 +1039,9 @@ export function evaluateIssueContext({
       openHighBugsCount: g3.details.openHighBugs.length,
       teamworkGraphConnected: g5.details.teamworkGraph.connected,
       teamworkGraphNodes: g5.details.teamworkGraph.nodeCount,
+      ownerWorkloadEvaluated: workload.evaluated,
+      ownerOpenItemsCount: workload.openCount,
+      ownerInProgressCount: workload.inProgressCount,
     },
   };
 }
@@ -886,7 +1060,7 @@ export function buildConfluenceBriefHtml(report) {
   const rows = report.gates
     .map(
       (g) =>
-        `<tr><td><strong>${esc(g.name)}</strong></td><td>${esc(g.status)}</td><td>${g.score} / ${g.maxPoints}</td><td>${esc(g.summary)}</td></tr>`
+        `<tr><td><strong>${esc(g.name)}</strong></td><td>${esc(g.status)}</td><td>${g.score} / ${g.maxPoints}</td><td>${esc(g.shareableSummary || g.summary)}</td></tr>`
     )
     .join('');
 
@@ -911,7 +1085,9 @@ export function buildConfluenceBriefHtml(report) {
 export function buildJiraCommentAdf(report, extraNote = '') {
   const lines = [
     `ShipGate Readiness Audit — ${report.verdict} (${report.score}/100 · ${report.stateFingerprint})`,
-    ...report.gates.map((g) => `• [${g.status}] ${g.name} (${g.score}/${g.maxPoints}): ${g.summary}`),
+    ...report.gates.map(
+      (g) => `• [${g.status}] ${g.name} (${g.score}/${g.maxPoints}): ${g.shareableSummary || g.summary}`
+    ),
     ...(report.recommendations.length > 0
       ? [`Next steps: ${report.recommendations.join(' ')}`]
       : []),

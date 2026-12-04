@@ -1,5 +1,5 @@
 /**
- * ShipGate Orchestration Service (v3 — Bar Raiser Hardened)
+ * ShipGate Orchestration Service
  *
  * Single source of truth used identically by Jira Issue Panel,
  * Project Control Tower, Rovo Agent, Atlassian MCP, and Jira Triggers.
@@ -9,6 +9,7 @@ import {
   buildJiraCommentAdf,
   evaluateIssueContext,
   extractIssueKeywords,
+  getBaseVerdict,
 } from '../engine/scoring.js';
 import {
   checkProjectApproverPermission,
@@ -44,6 +45,17 @@ import {
 } from './storage.js';
 
 /**
+ * Upper-cases an issue key and turns typographic hyphens back into ASCII, because the
+ * Control Tower renders keys with a non-breaking hyphen that users may copy and paste.
+ */
+function normalizeIssueKey(issueKey) {
+  return String(issueKey || '')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .trim()
+    .toUpperCase();
+}
+
+/**
  * Merges directly-linked Confluence pages (Jira Remote Links) with CQL matches,
  * preserving highest-confidence provenance when a page appears in both sets.
  */
@@ -68,7 +80,7 @@ export async function evaluateIssueEndToEnd(
   issueKey,
   { useAppAuth = false, preloadedIssue = null, siteUrl: siteUrlHint = '' } = {}
 ) {
-  const cleanKey = String(issueKey || preloadedIssue?.key || '').trim().toUpperCase();
+  const cleanKey = normalizeIssueKey(issueKey || preloadedIssue?.key);
   if (!cleanKey) {
     throw new Error('Missing required issueKey');
   }
@@ -89,11 +101,7 @@ export async function evaluateIssueEndToEnd(
       getSnapshot(cleanKey),
     ]);
 
-  const teamworkGraph = await queryTeamworkGraphContext({
-    useAppAuth,
-    issue,
-    remoteLinksCount: directPages.length,
-  });
+  const teamworkGraph = await queryTeamworkGraphContext({ useAppAuth, issue });
 
   const mergedPages = mergeConfluencePages(directPages, cqlPages);
 
@@ -133,8 +141,8 @@ async function mapWithConcurrency(items, concurrency, fn) {
 }
 
 /**
- * Scans active (non-Done) issues in a Jira project using the EXACT SAME evaluation
- * pipeline as the Issue Panel so Control Tower and Panel scores always match 100%.
+ * Scans active (non-Done) issues in a Jira project with the same evaluation pipeline
+ * the Issue Panel uses.
  */
 export async function scanProjectReleaseEndToEnd(projectKey, { maxIssues = 15, siteUrl = '' } = {}) {
   const cleanProject = String(projectKey || '').trim().toUpperCase();
@@ -165,10 +173,25 @@ export async function scanProjectReleaseEndToEnd(projectKey, { maxIssues = 15, s
 
   const avgScore = results.length > 0 ? Math.round(totalScore / results.length) : 0;
 
-  // Use Teamwork Graph status from the first evaluated issue (or run fresh if project has 0 active issues)
-  const teamworkGraph =
-    results[0]?.gates?.[4]?.details?.teamworkGraph ||
-    (await queryTeamworkGraphContext({ useAppAuth: false }));
+  // Summarise Teamwork Graph with the most loaded release owner in the queue
+  // (or query the current user's graph when the project has no active issues)
+  const graphGates = results
+    .map((r) => r.gates[4])
+    .sort(
+      (a, b) =>
+        Number(b.details.workload.overloaded) - Number(a.details.workload.overloaded) ||
+        Number(b.details.workload.evaluated) - Number(a.details.workload.evaluated) ||
+        b.details.workload.openCount - a.details.workload.openCount ||
+        b.details.teamworkGraph.nodeCount - a.details.teamworkGraph.nodeCount
+    );
+  const peakGraph = graphGates[0]?.details;
+  const teamworkGraph = peakGraph
+    ? {
+        ...peakGraph.teamworkGraph,
+        workload: peakGraph.workload,
+        adjustedIssueCount: results.filter((r) => r.ownerWorkloadAdjustment < 0).length,
+      }
+    : await queryTeamworkGraphContext({ useAppAuth: false });
 
   return {
     projectKey: cleanProject,
@@ -290,7 +313,7 @@ export async function recordShipDecisionEndToEnd({
   rationale,
   source = 'ui',
 }) {
-  const cleanKey = String(issueKey || '').trim().toUpperCase();
+  const cleanKey = normalizeIssueKey(issueKey);
   const rawDecision = String(decision || '').trim().toUpperCase();
   if (!['APPROVE', 'BLOCK', 'WAIVE'].includes(rawDecision)) {
     throw new Error('Decision must be one of: APPROVE, BLOCK, or WAIVE.');
@@ -357,9 +380,11 @@ export async function handleIssueUpdatedTrigger(issueKey) {
 
   const currentLabels = issue?.fields?.labels || [];
   const existingShipgate = currentLabels.filter((l) => String(l).startsWith('shipgate-'));
+  // Compare base verdicts: the trigger cannot see the interactive-only workload signal
+  const previousVerdict = getBaseVerdict(prev);
   const needsLabelSync =
-    prev?.verdict &&
-    prev.verdict !== report.verdict &&
+    previousVerdict &&
+    previousVerdict !== report.baseVerdict &&
     !(existingShipgate.length === 1 && existingShipgate[0] === report.recommendedLabel);
 
   if (needsLabelSync) {
@@ -370,11 +395,63 @@ export async function handleIssueUpdatedTrigger(issueKey) {
 
   return {
     issueKey,
-    previousVerdict: prev?.verdict || null,
+    previousVerdict,
     verdict: report.verdict,
     score: report.score,
     labelSynced: Boolean(needsLabelSync),
   };
+}
+
+/**
+ * Creates the seeder's postmortem page in the first Confluence space that accepts it
+ * (global spaces first). Doubles as the write-permission preflight: if no space works,
+ * it throws an actionable message and nothing has been created in Jira yet.
+ */
+async function createSeedPostmortem(projectKey) {
+  const notStarted = 'Seeding not started, nothing was created in Jira.';
+  let spaces = [];
+  try {
+    spaces = await listConfluenceSpaces();
+  } catch (err) {
+    throw new Error(
+      `${notStarted} ShipGate could not read Confluence (${err.message}). Install ShipGate on Confluence on this same site, check that you have Confluence access, then click Seed again.`
+    );
+  }
+  if (spaces.length === 0) {
+    throw new Error(
+      `${notStarted} No accessible Confluence space was found. Create a Confluence space (or ask for access to one), then click Seed again.`
+    );
+  }
+
+  const candidates = [...spaces]
+    .sort((a, b) => Number(b.type === 'global') - Number(a.type === 'global'))
+    .slice(0, 3);
+  const baseTitle = `Postmortem: Payments Webhook Retry Storm (${projectKey})`;
+  // The second title covers a space that still holds a page from an earlier attempt
+  const titles = [baseTitle, `${baseTitle} ${Date.now().toString(36)}`];
+  let lastError = '';
+
+  for (const space of candidates) {
+    for (const title of titles) {
+      try {
+        const page = await createConfluencePage({
+          spaceId: space.id,
+          title,
+          bodyHtml:
+            `<h1>Incident Postmortem — Payments Webhook Retry Storm</h1>` +
+            `<p>Component: <strong>payments</strong> / <strong>webhooks</strong>. Root cause: unthrottled retries overwhelmed DB pool during gateway switchover.</p>` +
+            `<p>Mandatory regression checklist: enforce exponential backoff and circuit breaker before any payments cutover.</p>`,
+        });
+        return { space, page };
+      } catch (err) {
+        lastError = err.message;
+      }
+    }
+  }
+
+  throw new Error(
+    `${notStarted} ShipGate could not create a page in any accessible Confluence space (${lastError}). Check that you can create pages in a space, then click Seed again.`
+  );
 }
 
 /**
@@ -393,7 +470,9 @@ export async function seedDemoWorkspaceEndToEnd(projectKey) {
   }
 
   const user = await fetchCurrentUser();
-  const spaces = await listConfluenceSpaces();
+  // Confluence is checked and written to BEFORE any Jira issue exists, so a site without a
+  // usable space gets a clear message instead of a half-seeded project
+  const { space, page: postmortemPage } = await createSeedPostmortem(cleanProject);
 
   const blocker = await createJiraIssue({
     projectKey: cleanProject,
@@ -448,13 +527,12 @@ export async function seedDemoWorkspaceEndToEnd(projectKey) {
 
   const siteUrl = await fetchSiteBaseUrl({ useAppAuth: false });
 
-  const createdPages = [];
-  if (spaces.length > 0) {
-    const space = spaces[0];
-    const uniqueSuffix = `${cleanProject}-${primary.key}`;
+  const createdPages = [postmortemPage];
+  const warnings = [];
+  try {
     const adrPage = await createConfluencePage({
       spaceId: space.id,
-      title: `ADR-014: Payment Gateway v3 Architecture (${uniqueSuffix})`,
+      title: `ADR-014: Payment Gateway v3 Architecture (${cleanProject}-${primary.key})`,
       bodyHtml:
         `<h1>ADR-014: Payment Gateway v3 Cutover</h1>` +
         `<p>Covers Jira issue <strong>${primary.key}</strong> and payments webhook migration.</p>` +
@@ -462,24 +540,22 @@ export async function seedDemoWorkspaceEndToEnd(projectKey) {
         `<p><strong>OPEN QUESTION:</strong> Confirm idempotency key TTL for duplicate Stripe/PayPal webhook retries before 100% cutover.</p>` +
         `<p><strong>SECURITY REVIEW PENDING:</strong> Linked to ${blocker.key}.</p>`,
     });
-    createdPages.push(adrPage);
+    createdPages.unshift(adrPage);
 
-    if (siteUrl && adrPage.webui) {
-      await createJiraRemoteLink(primary.key, {
+    const linked =
+      siteUrl &&
+      adrPage.webui &&
+      (await createJiraRemoteLink(primary.key, {
         url: `${siteUrl}/wiki${adrPage.webui}`,
         title: adrPage.title,
-      });
+      }));
+    if (!linked) {
+      warnings.push(
+        `ADR-014 was created but could not be remote-linked to ${primary.key}; ShipGate will find it through Confluence search instead.`
+      );
     }
-
-    const postmortemPage = await createConfluencePage({
-      spaceId: space.id,
-      title: `Postmortem: Payments Webhook Retry Storm (${cleanProject})`,
-      bodyHtml:
-        `<h1>Incident Postmortem — Payments Webhook Retry Storm</h1>` +
-        `<p>Component: <strong>payments</strong> / <strong>webhooks</strong>. Root cause: unthrottled retries overwhelmed DB pool during gateway switchover.</p>` +
-        `<p>Mandatory regression checklist: enforce exponential backoff and circuit breaker before any payments cutover.</p>`,
-    });
-    createdPages.push(postmortemPage);
+  } catch (err) {
+    warnings.push(`Jira issues were created, but the ADR-014 page was not: ${err.message}`);
   }
 
   const record = {
@@ -491,6 +567,8 @@ export async function seedDemoWorkspaceEndToEnd(projectKey) {
       { key: readyTask.key, role: 'Verified Telemetry Task (SHIP expected)' },
     ],
     createdPages,
+    spaceKey: space.key || '',
+    warnings,
   };
 
   await saveSeedRecord(cleanProject, record);

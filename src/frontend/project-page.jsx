@@ -1,10 +1,10 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import ForgeReconciler, {
   Badge,
-  BarChart,
   Box,
   ButtonGroup,
   CodeBlock,
+  DonutChart,
   DynamicTable,
   EmptyState,
   Heading,
@@ -32,15 +32,48 @@ function verdictAppearance(verdict) {
   return 'removed';
 }
 
-const MCP_SNIPPET = `# Pre-merge Governance Gate for Claude Code, Cursor, Codex, or Antigravity via Atlassian MCP (rovo:mcp):
-1. evaluate-issue-readiness(issueKey: "KAN-2")
-   -> Returns deterministic 0-100 score, SHIP/CAUTION/BLOCK verdict, stateFingerprint, clickable blockers, Confluence ADR risks & postmortems, and Teamwork Graph edges.
-2. scan-project-release(projectKey: "KAN", maxIssues: 25)
-   -> Scans active (non-Done) Jira issues with the exact same 5-gate engine as the Issue Panel.
-3. publish-readiness-brief(issueKey: "KAN-2")
-   -> Creates or updates the single canonical Confluence Readiness Brief (versioned, zero duplicate spam).
-4. record-ship-decision(issueKey: "KAN-2", decision: "WAIVE", rationale: "...")
-   -> Governance enforced: external MCP agents may issue a fail-safe BLOCK, while APPROVE/WAIVE are logged as PROPOSED_* requiring human approver confirmation in Jira.`;
+// One fixed colour per verdict, keyed by name so it never shifts when a verdict has no issues
+const VERDICT_COLORS = [
+  { key: 'SHIP', value: '#22A06B' },
+  { key: 'CAUTION', value: '#E2B203' },
+  { key: 'BLOCK', value: '#E2483D' },
+];
+
+const VERDICT_RISK_ORDER = { BLOCK: 0, CAUTION: 1, SHIP: 2 };
+
+// Non-breaking hyphen and spaces keep issue keys and scores on a single table line
+const noWrapKey = (issueKey) => String(issueKey || '').replace(/-/g, '\u2011');
+const noWrapScore = (score) => `${score}\u00a0/\u00a0100`;
+
+// Picks the issue used in the MCP example: the seeded release cutover while it is still
+// blocked, otherwise the riskiest active issue, otherwise the seeded key
+function pickExampleIssueKey(scan) {
+  const issues = scan?.issues || [];
+  const seededKey = scan?.seedRecord?.createdIssues?.[0]?.key;
+  if (issues.some((i) => i.issueKey === seededKey && i.verdict === 'BLOCK')) return seededKey;
+  const riskiest = [...issues].sort(
+    (a, b) => VERDICT_RISK_ORDER[a.verdict] - VERDICT_RISK_ORDER[b.verdict] || a.score - b.score
+  )[0];
+  return riskiest?.issueKey || seededKey || '<ISSUE-KEY>';
+}
+
+function buildMcpSnippet(issueKey, projectKey) {
+  return `# Pre-merge gate for external coding agents via Atlassian MCP (rovo:mcp)
+
+1. evaluate-issue-readiness(issueKey: "${issueKey}")
+   -> 0-100 score, SHIP/CAUTION/BLOCK verdict, state fingerprint,
+      blockers, ADR risks, postmortems and Teamwork Graph owner workload
+
+2. scan-project-release(projectKey: "${projectKey}", maxIssues: 25)
+   -> every active (not Done) issue, same 5-gate engine as the issue panel
+
+3. publish-readiness-brief(issueKey: "${issueKey}")
+   -> creates or updates the one Confluence Readiness Brief for the issue
+
+4. record-ship-decision(issueKey: "${issueKey}", decision: "WAIVE", rationale: "...")
+   -> agents may BLOCK; APPROVE/WAIVE are stored as PROPOSED_* until
+      a human approver confirms them in Jira`;
+}
 
 const ProjectControlTower = () => {
   const [scan, setScan] = useState(null);
@@ -72,24 +105,34 @@ const ProjectControlTower = () => {
     setNotice(null);
     try {
       const res = await invoke('seedDemoWorkspace', {});
+      const keys = (res.createdIssues || []).map((i) => i.key).join(', ');
+      const indexingNote =
+        'Wait ~30 seconds for Confluence search indexing, then click Rescan.';
       if (res.alreadySeeded) {
         setNotice({
           appearance: 'information',
           title: `Demo Scenario Already Seeded in ${res.projectKey}`,
-          body: `Existing demo issues (${(res.createdIssues || []).map((i) => i.key).join(', ')}) preserved — seeder is idempotent.`,
+          body: [`Existing demo issues (${keys}) were kept; the seeder runs once per project.`, indexingNote],
         });
       } else {
+        const warnings = res.warnings || [];
         setNotice({
-          appearance: 'confirmation',
+          appearance: warnings.length > 0 ? 'warning' : 'confirmation',
           title: `Sample Release Scenario Seeded in ${res.projectKey}`,
-          body: `Created ${res.createdIssues.length} linked Jira issues (${res.createdIssues
-            .map((i) => i.key)
-            .join(', ')}) and ${res.createdPages.length} Confluence pages (Remote-linked ADR with OPEN QUESTION + SEV-1 Postmortem). Refreshing Control Tower...`,
+          body: [
+            `Created ${res.createdIssues.length} Jira issues (${keys}) and ${res.createdPages.length} Confluence page(s).`,
+            ...warnings,
+            indexingNote,
+          ],
         });
       }
       await runScan();
     } catch (err) {
-      setError(err?.message || 'Failed to seed demo workspace.');
+      setNotice({
+        appearance: 'error',
+        title: 'Sample Release Scenario Was Not Seeded',
+        body: [err?.message || 'Failed to seed demo workspace.'],
+      });
     } finally {
       setSeeding(false);
     }
@@ -108,13 +151,13 @@ const ProjectControlTower = () => {
 
   const issueHead = {
     cells: [
-      { key: 'key', content: 'Issue' },
-      { key: 'summary', content: 'Summary' },
-      { key: 'verdict', content: 'Verdict' },
-      { key: 'score', content: 'Score' },
-      { key: 'blockers', content: 'Blockers' },
-      { key: 'adr', content: 'ADR Risks' },
-      { key: 'next', content: 'Top Recommendation' },
+      { key: 'key', content: 'Issue', width: 10 },
+      { key: 'summary', content: 'Summary', width: 24 },
+      { key: 'verdict', content: 'Verdict', width: 10 },
+      { key: 'score', content: 'Score', width: 10 },
+      { key: 'blockers', content: 'Blockers', width: 8 },
+      { key: 'adr', content: 'ADR Risks', width: 8 },
+      { key: 'next', content: 'Top Recommendation', width: 30 },
     ],
   };
 
@@ -125,10 +168,10 @@ const ProjectControlTower = () => {
         key: 'key',
         content: item.issueUrl ? (
           <Link href={item.issueUrl} openNewTab>
-            <Strong>{item.issueKey}</Strong>
+            <Strong>{noWrapKey(item.issueKey)}</Strong>
           </Link>
         ) : (
-          <Strong>{item.issueKey}</Strong>
+          <Strong>{noWrapKey(item.issueKey)}</Strong>
         ),
       },
       { key: 'summary', content: item.summary },
@@ -140,7 +183,7 @@ const ProjectControlTower = () => {
           </Lozenge>
         ),
       },
-      { key: 'score', content: `${item.score} / 100` },
+      { key: 'score', content: noWrapScore(item.score) },
       { key: 'blockers', content: String(item.contextSummary.openBlockersCount) },
       { key: 'adr', content: String(item.contextSummary.adrOpenRisksCount) },
       { key: 'next', content: item.recommendations?.[0] || '—' },
@@ -163,7 +206,7 @@ const ProjectControlTower = () => {
     key: d.id,
     cells: [
       { key: 'when', content: new Date(d.recordedAt).toLocaleString() },
-      { key: 'issue', content: <Strong>{d.issueKey}</Strong> },
+      { key: 'issue', content: <Strong>{noWrapKey(d.issueKey)}</Strong> },
       {
         key: 'decision',
         content: (
@@ -187,13 +230,24 @@ const ProjectControlTower = () => {
     ],
   }));
 
-  const chartData = scan
-    ? [
-        ['SHIP (Ready)', scan.verdictCounts.SHIP || 0],
-        ['CAUTION', scan.verdictCounts.CAUTION || 0],
-        ['BLOCK (Hold)', scan.verdictCounts.BLOCK || 0],
-      ]
-    : [];
+  // [verdict, slice label, issue count]; a donut has no numeric axis, so counts stay integers
+  const chartData = ['SHIP', 'CAUTION', 'BLOCK']
+    .map((verdict) => [verdict, `${verdict}: ${scan?.verdictCounts?.[verdict] || 0}`, scan?.verdictCounts?.[verdict] || 0])
+    .filter((row) => row[2] > 0);
+
+  const graph = scan?.teamworkGraph;
+  const workload = graph?.workload;
+  const adjustedIssueCount = graph?.adjustedIssueCount || 0;
+  let graphTag = 'Owner Work Graph: not available';
+  if (workload?.evaluated) {
+    graphTag = `Peak owner load: ${workload.openCount} open, ${workload.inProgressCount} in progress`;
+  } else if (graph?.connected) {
+    graphTag = `Owner Work Graph: ${graph.nodeCount} items`;
+  }
+  const graphTagColor = adjustedIssueCount > 0 ? 'yellow' : graph?.connected ? 'teal' : 'grey';
+
+  const exampleIssueKey = pickExampleIssueKey(scan);
+  const mcpSnippet = buildMcpSnippet(exampleIssueKey, scan?.projectKey || '<PROJECT-KEY>');
 
   const alreadySeeded = Boolean(scan?.seedRecord);
 
@@ -230,7 +284,11 @@ const ProjectControlTower = () => {
 
         {notice ? (
           <SectionMessage title={notice.title} appearance={notice.appearance}>
-            <Text>{notice.body}</Text>
+            <Stack space="space.050">
+              {notice.body.map((line, idx) => (
+                <Text key={`notice-${idx}`}>{line}</Text>
+              ))}
+            </Stack>
           </SectionMessage>
         ) : null}
 
@@ -241,14 +299,7 @@ const ProjectControlTower = () => {
             <Tag text={`SHIP: ${scan.verdictCounts.SHIP}`} color="green" />
             <Tag text={`CAUTION: ${scan.verdictCounts.CAUTION}`} color="yellow" />
             <Tag text={`BLOCK: ${scan.verdictCounts.BLOCK}`} color={scan.verdictCounts.BLOCK > 0 ? 'red' : 'grey'} />
-            <Tag
-              text={
-                scan.teamworkGraph?.connected
-                  ? `Owner Work Graph: ${scan.teamworkGraph.nodeCount} edges`
-                  : 'Owner Work Graph: 0 edges'
-              }
-              color={scan.teamworkGraph?.connected ? 'teal' : 'grey'}
-            />
+            <Tag text={graphTag} color={graphTagColor} />
           </TagGroup>
         ) : null}
 
@@ -263,12 +314,16 @@ const ProjectControlTower = () => {
             <Box paddingBlockStart="space.200">
               {scan && scan.issues.length > 0 ? (
                 <Stack space="space.200">
-                  <BarChart
+                  <DonutChart
                     data={chartData}
-                    xAccessor={0}
-                    yAccessor={1}
+                    colorAccessor={0}
+                    labelAccessor={1}
+                    valueAccessor={2}
+                    colorPalette={VERDICT_COLORS}
+                    showMarkLabels
+                    height={280}
                     title="Active Release Verdict Distribution"
-                    subtitle="Live 5-gate readiness classification (shared engine with Jira Issue Panel)"
+                    subtitle="Issues per verdict (same 5-gate engine as the Jira issue panel)"
                   />
                   <DynamicTable head={issueHead} rows={issueRows} rowsPerPage={10} />
                 </Stack>
@@ -298,15 +353,24 @@ const ProjectControlTower = () => {
             <Box paddingBlockStart="space.200">
               <Stack space="space.200">
                 <SectionMessage
-                  title="Teamwork Graph Telemetry"
-                  appearance={scan?.teamworkGraph?.connected ? 'confirmation' : 'information'}
+                  title="Teamwork Graph Owner Workload"
+                  appearance={adjustedIssueCount > 0 ? 'warning' : graph?.connected ? 'confirmation' : 'information'}
                 >
                   <Stack space="space.050">
                     <Text>
-                      <Strong>Status:</Strong> {scan?.teamworkGraph?.diagnostic || 'Ready'}
+                      <Strong>Status:</Strong> {graph?.diagnostic || 'Not queried yet'}
                     </Text>
                     <Text>
-                      <Strong>Connected Work Edges:</Strong> {scan?.teamworkGraph?.nodeCount ?? 0}
+                      <Strong>Peak owner load:</Strong>{' '}
+                      {workload?.evaluated
+                        ? `${workload.openCount} other open item(s), ${workload.inProgressCount} in progress`
+                        : 'not scored (needs an assigned issue and live item statuses)'}
+                    </Text>
+                    <Text>
+                      <Strong>Issues with a Gate 5 workload penalty:</Strong> {adjustedIssueCount}
+                    </Text>
+                    <Text>
+                      Gate 5 subtracts 4 points when an owner has 5 or more other open items, or 3 or more in progress.
                     </Text>
                   </Stack>
                 </SectionMessage>
@@ -315,8 +379,8 @@ const ProjectControlTower = () => {
                   <Stack space="space.100">
                     <Text>
                       ShipGate registers <Strong>rovo:agent (ShipGate Guardian)</Strong>,{' '}
-                      <Strong>rovo:skill (shipgate-readiness)</Strong>, and{' '}
-                      <Strong>rovo:mcp (ShipGate Context MCP)</Strong> exposing 4 governance-enforced tools for Rovo Studio and external coding agents.
+                      <Strong>rovo:skill (shipgate-readiness-skill)</Strong>, and{' '}
+                      <Strong>rovo:mcp (ShipGate Context MCP)</Strong> with 4 tools for Rovo and external coding agents.
                     </Text>
                     <Inline space="space.100">
                       <Badge appearance="added">rovo:agent</Badge>
@@ -327,7 +391,7 @@ const ProjectControlTower = () => {
                   </Stack>
                 </SectionMessage>
 
-                <CodeBlock language="text" text={MCP_SNIPPET} />
+                <CodeBlock language="text" text={mcpSnippet} shouldWrapLongLines />
               </Stack>
             </Box>
           </TabPanel>

@@ -1,5 +1,5 @@
 /**
- * Atlassian Cloud API & Teamwork Graph Service Layer (v3 — Bar Raiser Hardened)
+ * Atlassian Cloud API & Teamwork Graph Service Layer
  *
  * Unites:
  * - Jira REST v3 (issues, JQL active search, remote links, permissions, comments, labels)
@@ -7,6 +7,7 @@
  * - Atlassian Teamwork Graph API (`requestTeamworkGraph` with issue-anchored + user-anchored context)
  */
 import api, { route } from '@forge/api';
+import { normalizeTeamworkGraphEdges } from '../engine/scoring.js';
 
 function getClient(useAppAuth = false) {
   return useAppAuth ? api.asApp() : api.asUser();
@@ -501,56 +502,37 @@ export async function checkProjectApproverPermission(projectKey) {
   }
 }
 
-/**
- * Queries Atlassian Teamwork Graph API for the issue assignee's assigned Jira work graph
- * (`atlassianUserAssignedJiraWorkItems`) as supplementary owner workload telemetry.
- */
-export async function queryTeamworkGraphContext({
-  useAppAuth = false,
-  issue = null,
-} = {}) {
-  if (useAppAuth) {
-    return {
-      connected: false,
-      nodeCount: 0,
-      source: 'trigger-no-user-context',
-      diagnostic: 'Background trigger runs asApp(); Owner Work Graph requires interactive user context.',
-      nodes: [],
-    };
-  }
+// Curated queries return at most 25 rows per page
+const OWNER_WORK_PAGE_SIZE = 25;
 
-  const userClient = api.asUser();
-  if (typeof userClient.requestTeamworkGraph !== 'function') {
-    return {
-      connected: false,
-      nodeCount: 0,
-      source: 'sdk-unavailable',
-      diagnostic: 'requestTeamworkGraph not available in current runtime.',
-      nodes: [],
-    };
-  }
+// Selections for the `atlassianUserAssignedJiraWorkItems` curated query, richest first.
+// `status` is a separate graph object type and needs the read:graph:issue-status:jira scope.
+// If the detailed selection errors or returns nothing (for example an admin switched that
+// scope off), the minimal one still proves the owner's work edges without scoring them.
+const OWNER_WORK_SELECTIONS = [
+  `__typename
+          ... on JiraWorkItem {
+            id
+            key
+            summary
+            webUrl
+            status {
+              name
+              statusCategory {
+                key
+              }
+            }
+          }`,
+  '__typename',
+];
 
-  // Prefer the issue assignee's accountId so graph traversal reflects the issue's actual owner,
-  // falling back to the current authenticated user if unassigned.
-  const targetAccountId = issue?.fields?.assignee?.accountId || (await fetchCurrentUser())?.accountId;
-  if (!targetAccountId) {
-    return {
-      connected: false,
-      nodeCount: 0,
-      source: 'missing-account-id',
-      diagnostic: 'Could not resolve Atlassian accountId for Owner Work Graph lookup.',
-      nodes: [],
-    };
-  }
-
-  const operationName = 'shipgate_ownerAssignedWork';
-  const query = `
+function buildOwnerWorkQuery(operationName, selection) {
+  return `
     query ${operationName}($userId: ID!, $first: Int) {
       atlassianUserAssignedJiraWorkItems(userId: $userId, first: $first) {
         edges {
-          cursor
           node {
-            __typename
+          ${selection}
           }
         }
         pageInfo {
@@ -559,65 +541,89 @@ export async function queryTeamworkGraphContext({
       }
     }
   `;
+}
 
+function emptyGraphResult(source, diagnostic) {
+  return { connected: false, nodeCount: 0, source, diagnostic, nodes: [] };
+}
+
+/**
+ * Queries the Atlassian Teamwork Graph API for the Jira work items assigned to the issue's
+ * owner (key, summary, status), which Gate 5 uses to measure concurrent workload.
+ */
+export async function queryTeamworkGraphContext({ useAppAuth = false, issue = null } = {}) {
+  if (useAppAuth) {
+    return emptyGraphResult(
+      'trigger-no-user-context',
+      'Background trigger runs asApp(); Teamwork Graph needs an interactive user.'
+    );
+  }
+
+  const userClient = api.asUser();
+  if (typeof userClient.requestTeamworkGraph !== 'function') {
+    return emptyGraphResult('sdk-unavailable', 'requestTeamworkGraph is not available in this runtime.');
+  }
+
+  // Traverse from the issue assignee. For unassigned issues the current user's graph is
+  // still shown, but marked so that it is never scored as the release owner's workload.
+  const assigneeId = issue?.fields?.assignee?.accountId;
+  const targetAccountId = assigneeId || (await fetchCurrentUser())?.accountId;
+  if (!targetAccountId) {
+    return emptyGraphResult('missing-account-id', 'Could not resolve an Atlassian accountId.');
+  }
+  const subject = assigneeId ? 'assignee' : 'current-user';
+  const ownerLabel = issue?.fields?.assignee?.displayName || 'current user';
+
+  const operationName = 'shipgate_ownerAssignedWork';
   const candidates = [`ari:cloud:identity::user/${targetAccountId}`, targetAccountId];
   let lastDiagnostic = '';
 
   for (const userId of candidates) {
-    try {
-      const res = await userClient.requestTeamworkGraph(
-        query,
-        { userId, first: 15 },
-        operationName
-      );
-      const json = await safeJson(res);
+    for (const selection of OWNER_WORK_SELECTIONS) {
+      try {
+        const res = await userClient.requestTeamworkGraph(
+          buildOwnerWorkQuery(operationName, selection),
+          { userId, first: OWNER_WORK_PAGE_SIZE },
+          operationName
+        );
+        const json = await safeJson(res);
 
-      if (!res.ok) {
-        lastDiagnostic = `TWG HTTP ${res.status}`;
-        continue;
+        if (!res.ok) {
+          lastDiagnostic = `Teamwork Graph returned HTTP ${res.status}.`;
+          continue;
+        }
+
+        const errors = Array.isArray(json?.errors) ? json.errors : [];
+        const connection = json?.data?.atlassianUserAssignedJiraWorkItems;
+        const nodes = normalizeTeamworkGraphEdges(connection?.edges);
+
+        if (nodes.length > 0) {
+          return {
+            connected: true,
+            nodeCount: nodes.length,
+            hasMore: Boolean(connection?.pageInfo?.hasNextPage),
+            subject,
+            source: 'requestTeamworkGraph',
+            diagnostic: `Live Atlassian Teamwork Graph: ${nodes.length} assigned work item(s) for ${ownerLabel}.`,
+            nodes,
+          };
+        }
+
+        if (errors.length > 0) {
+          lastDiagnostic = `Teamwork Graph query error: ${errors[0]?.message || 'scope or data unavailable'}.`;
+        } else if (selection === OWNER_WORK_SELECTIONS[OWNER_WORK_SELECTIONS.length - 1]) {
+          return emptyGraphResult(
+            'requestTeamworkGraph',
+            'Teamwork Graph queried successfully and returned 0 assigned work items.'
+          );
+        }
+      } catch (err) {
+        lastDiagnostic = `Teamwork Graph unavailable: ${err.message}.`;
       }
-
-      const errors = Array.isArray(json?.errors) ? json.errors : [];
-      const edges = json?.data?.atlassianUserAssignedJiraWorkItems?.edges || [];
-
-      if (edges.length > 0) {
-        const ownerLabel = issue?.fields?.assignee?.displayName || 'current user';
-        return {
-          connected: true,
-          nodeCount: edges.length,
-          source: 'requestTeamworkGraph',
-          diagnostic: `Owner work graph live via Atlassian Teamwork Graph (${edges.length} assigned work edge(s) for ${ownerLabel})`,
-          nodes: edges.map((e, idx) => ({
-            key: e?.cursor || `twg-${idx + 1}`,
-            title: e?.node?.__typename || 'JiraWorkItem',
-            type: e?.node?.__typename || 'atlassian:work-item',
-          })),
-        };
-      }
-
-      if (errors.length === 0) {
-        return {
-          connected: false,
-          nodeCount: 0,
-          source: 'requestTeamworkGraph',
-          diagnostic: 'Atlassian Teamwork Graph queried successfully (0 assigned work edges returned)',
-          nodes: [],
-        };
-      }
-
-      lastDiagnostic = `TWG query note: ${errors[0]?.message || 'scope/data unavailable'}`;
-    } catch (err) {
-      lastDiagnostic = `TWG fallback: ${err.message}`;
     }
   }
 
-  return {
-    connected: false,
-    nodeCount: 0,
-    source: 'teamwork-graph-fallback',
-    diagnostic: lastDiagnostic || 'Owner work graph unavailable',
-    nodes: [],
-  };
+  return emptyGraphResult('teamwork-graph-fallback', lastDiagnostic || 'Teamwork Graph unavailable.');
 }
 
 /**

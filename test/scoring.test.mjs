@@ -9,9 +9,12 @@ import {
   evaluateIssueContext,
   extractAdfText,
   extractIssueKeywords,
+  getBaseVerdict,
   isPositiveSignOffComment,
   isStatusDone,
+  normalizeTeamworkGraphEdges,
   stripHtml,
+  OWNER_WORKLOAD_LIMITS,
 } from '../src/engine/scoring.js';
 
 function makeIssue(overrides = {}) {
@@ -61,6 +64,34 @@ function makeIssue(overrides = {}) {
       ...overrides,
     },
   };
+}
+
+const CLEAN_PAGES = [
+  {
+    id: '100',
+    title: 'ADR-014: Clean Spec (PAY-101)',
+    bodyHtml: '<p>Approved architecture.</p>',
+    updatedAt: '2026-11-30T00:00:00Z',
+    matchSource: 'Jira Remote Link',
+  },
+];
+
+const TRIGGER_GRAPH = { connected: false, nodeCount: 0, source: 'trigger-no-user-context', diagnostic: 'No user.' };
+
+// Builds a live Teamwork Graph result with one assigned work item per status category (PAY-201...)
+function liveGraph(categories) {
+  const names = { new: 'To Do', indeterminate: 'In Progress', done: 'Done' };
+  const nodes = normalizeTeamworkGraphEdges(
+    categories.map((category, i) => ({
+      node: {
+        __typename: 'JiraWorkItem',
+        key: `PAY-${201 + i}`,
+        summary: `Work item ${201 + i}`,
+        status: { name: names[category], statusCategory: { key: category } },
+      },
+    }))
+  );
+  return { connected: true, nodeCount: nodes.length, subject: 'assignee', source: 'requestTeamworkGraph', nodes };
 }
 
 describe('ShipGate Pure Parsing & Negation Guards', () => {
@@ -491,32 +522,49 @@ describe('ShipGate 5-Gate Readiness & Governance Engine', () => {
     assert.equal(report.pendingProposal.decision, 'PROPOSED_APPROVE');
   });
 
-  it('guarantees exact score parity between interactive Issue Panel (TWG live) and background Trigger (TWG unavailable)', () => {
+  it('matches the background Trigger score when live Teamwork Graph shows a manageable owner workload', () => {
     const issue = makeIssue();
-    const pages = [
-      {
-        id: '100',
-        title: 'ADR-014: Clean Spec (PAY-101)',
-        bodyHtml: '<p>Approved architecture.</p>',
-        updatedAt: '2026-11-30T00:00:00Z',
-        matchSource: 'Jira Remote Link',
-      },
-    ];
     const panelReport = evaluateIssueContext({
       issue,
-      confluencePages: pages,
-      teamworkGraph: { connected: true, nodeCount: 4, source: 'requestTeamworkGraph' },
+      confluencePages: CLEAN_PAGES,
+      teamworkGraph: liveGraph(['new', 'indeterminate', 'done']),
       nowMs: now,
     });
     const triggerReport = evaluateIssueContext({
       issue,
-      confluencePages: pages,
-      teamworkGraph: { connected: false, nodeCount: 0, source: 'trigger-no-user-context' },
+      confluencePages: CLEAN_PAGES,
+      teamworkGraph: TRIGGER_GRAPH,
       nowMs: now,
     });
 
     assert.equal(panelReport.score, triggerReport.score);
     assert.equal(panelReport.verdict, triggerReport.verdict);
+    assert.equal(panelReport.ownerWorkloadAdjustment, 0);
+    assert.equal(panelReport.contextSummary.ownerWorkloadEvaluated, true);
+    assert.equal(triggerReport.contextSummary.ownerWorkloadEvaluated, false);
+    assert.match(triggerReport.gates[4].summary, /Workload not scored/);
+  });
+
+  it('differs from the Trigger by exactly the declared penalty on an overloaded owner, keeping base parity', () => {
+    const issue = makeIssue();
+    const panelReport = evaluateIssueContext({
+      issue,
+      confluencePages: CLEAN_PAGES,
+      teamworkGraph: liveGraph(['new', 'new', 'new', 'new', 'new', 'new']),
+      nowMs: now,
+    });
+    const triggerReport = evaluateIssueContext({
+      issue,
+      confluencePages: CLEAN_PAGES,
+      teamworkGraph: TRIGGER_GRAPH,
+      nowMs: now,
+    });
+
+    assert.equal(triggerReport.score - panelReport.score, OWNER_WORKLOAD_LIMITS.penalty);
+    assert.equal(panelReport.ownerWorkloadAdjustment, -OWNER_WORKLOAD_LIMITS.penalty);
+    assert.equal(panelReport.baseScore, triggerReport.score);
+    assert.equal(panelReport.baseVerdict, triggerReport.verdict);
+    assert.equal(panelReport.stateFingerprint, triggerReport.stateFingerprint);
   });
 
   it('prevents indirect CQL wiki docs mentioning "unresolved" or many stale docs from causing false ADR failures', () => {
@@ -552,6 +600,161 @@ describe('ShipGate 5-Gate Readiness & Governance Engine', () => {
     });
     assert.equal(reportStale.gates[1].score, 17);
     assert.equal(reportStale.verdict, 'SHIP');
+  });
+});
+
+describe('ShipGate Gate 5 Teamwork Graph Owner Workload', () => {
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  const evaluate = (teamworkGraph, extra = {}) =>
+    evaluateIssueContext({
+      issue: makeIssue(),
+      confluencePages: CLEAN_PAGES,
+      teamworkGraph,
+      siteUrl: 'https://example.atlassian.net',
+      nowMs: now,
+      ...extra,
+    });
+
+  it('normalizes detailed and identity-only graph edges into flat work items', () => {
+    const [detailed, minimal] = normalizeTeamworkGraphEdges([
+      {
+        node: {
+          __typename: 'JiraWorkItem',
+          key: 'pay-7',
+          summary: 'Rotate keys',
+          webUrl: 'https://example.atlassian.net/browse/PAY-7',
+          status: { name: 'In Review', statusCategory: { key: 'indeterminate' } },
+        },
+      },
+      { node: { __typename: 'JiraWorkItem' } },
+      { node: null },
+    ]);
+
+    assert.deepEqual(detailed, {
+      key: 'PAY-7',
+      summary: 'Rotate keys',
+      status: 'In Review',
+      statusCategory: 'indeterminate',
+      url: 'https://example.atlassian.net/browse/PAY-7',
+      type: 'JiraWorkItem',
+    });
+    assert.equal(minimal.key, '');
+    assert.equal(minimal.statusCategory, '');
+    assert.deepEqual(normalizeTeamworkGraphEdges(undefined), []);
+  });
+
+  it('changes Gate 5 score, status, and evidence when Teamwork Graph data changes', () => {
+    const light = evaluate(liveGraph(['new', 'new']));
+    const heavy = evaluate(liveGraph(['new', 'new', 'new', 'new', 'indeterminate']));
+
+    assert.equal(light.gates[4].score, 11);
+    assert.equal(light.gates[4].status, 'PASS');
+    assert.equal(light.gates[4].details.workload.openCount, 2);
+
+    assert.equal(heavy.gates[4].score, 11 - OWNER_WORKLOAD_LIMITS.penalty);
+    assert.equal(heavy.gates[4].status, 'WARN');
+    assert.equal(heavy.score, light.score - OWNER_WORKLOAD_LIMITS.penalty);
+    assert.equal(heavy.contextSummary.ownerOpenItemsCount, 5);
+    assert.match(heavy.gates[4].summary, /5 other open assigned item\(s\), 1 in progress/);
+    assert.match(heavy.gates[4].summary, /PAY-205 \(In Progress\)/);
+    assert.ok(heavy.recommendations.some((r) => r.includes('Rebalance')));
+    const links = heavy.evidenceLinks.filter((e) => e.provenance === 'Teamwork Graph');
+    assert.equal(links.length, 5);
+    assert.equal(links[0].url, 'https://example.atlassian.net/browse/PAY-205');
+    assert.ok(!light.evidenceLinks.some((e) => e.provenance === 'Teamwork Graph'));
+  });
+
+  it('flags three concurrent in-progress items even below the open-item limit', () => {
+    const report = evaluate(liveGraph(['indeterminate', 'indeterminate', 'indeterminate']));
+    assert.equal(report.gates[4].status, 'WARN');
+    assert.equal(report.contextSummary.ownerInProgressCount, 3);
+  });
+
+  it('never counts done items, duplicates, or the audited issue against the owner', () => {
+    const graph = liveGraph(['new', 'new', 'new', 'new', 'done', 'done']);
+    graph.nodes.push({ ...graph.nodes[0] });
+    graph.nodes.push({ key: 'PAY-101', status: 'In Progress', statusCategory: 'indeterminate' });
+    const report = evaluate(graph);
+
+    assert.equal(report.gates[4].details.workload.openCount, 4);
+    assert.equal(report.ownerWorkloadAdjustment, 0);
+  });
+
+  it('is deterministic regardless of the order Teamwork Graph returns items in', () => {
+    const graph = liveGraph(['new', 'indeterminate', 'new', 'new', 'new', 'new']);
+    const reversed = { ...graph, nodes: [...graph.nodes].reverse() };
+    assert.equal(evaluate(graph).gates[4].summary, evaluate(reversed).gates[4].summary);
+    assert.equal(evaluate(graph).score, evaluate(reversed).score);
+  });
+
+  it('applies no penalty when statuses are missing or the issue has no assignee', () => {
+    const identityOnly = evaluate({
+      connected: true,
+      nodeCount: 9,
+      subject: 'assignee',
+      nodes: normalizeTeamworkGraphEdges(Array.from({ length: 9 }, () => ({ node: { __typename: 'JiraWorkItem' } }))),
+    });
+    assert.equal(identityOnly.ownerWorkloadAdjustment, 0);
+    assert.match(identityOnly.gates[4].summary, /status unavailable, workload not scored/);
+
+    const viewerGraph = { ...liveGraph(Array(8).fill('new')), subject: 'current-user' };
+    const unassigned = evaluate(viewerGraph, { issue: makeIssue({ assignee: null }) });
+    assert.equal(unassigned.ownerWorkloadAdjustment, 0);
+    assert.match(unassigned.gates[4].summary, /issue is unassigned/);
+  });
+
+  it('can move SHIP to CAUTION without faking verdict drift against the background Trigger', () => {
+    // No sign-off comment and no spec: 83/100 SHIP before the workload signal
+    const issue = makeIssue({ comment: { comments: [] } });
+    const heavy = evaluate(liveGraph(Array(6).fill('new')), { issue, confluencePages: [] });
+    assert.equal(heavy.baseScore, 83);
+    assert.equal(heavy.baseVerdict, 'SHIP');
+    assert.equal(heavy.score, 79);
+    assert.equal(heavy.verdict, 'CAUTION');
+    assert.equal(heavy.recommendedLabel, 'shipgate-caution');
+
+    // Trigger runs after the panel saved its snapshot
+    const trigger = evaluate(TRIGGER_GRAPH, { issue, confluencePages: [], previousSnapshot: heavy });
+    assert.equal(trigger.verdict, 'SHIP');
+    assert.equal(trigger.lastTransition, null);
+    // Panel runs after the trigger saved its snapshot
+    const panelAgain = evaluate(liveGraph(Array(6).fill('new')), {
+      issue,
+      confluencePages: [],
+      previousSnapshot: trigger,
+    });
+    assert.equal(panelAgain.lastTransition, null);
+    assert.equal(getBaseVerdict({ verdict: 'BLOCK' }), 'BLOCK');
+    assert.equal(getBaseVerdict(null), null);
+  });
+
+  it('keeps a human BLOCK at zero and keeps a confirmed WAIVE valid under heavy workload', () => {
+    const graph = liveGraph(Array(7).fill('indeterminate'));
+    const blocked = evaluate(graph, {
+      latestDecision: { decision: 'BLOCK', actor: 'Release Manager', rationale: 'Code freeze.' },
+    });
+    assert.equal(blocked.gates[4].score, 0);
+    assert.equal(blocked.gates[4].status, 'FAIL');
+    assert.equal(blocked.ownerWorkloadAdjustment, 0);
+
+    const waived = evaluate(graph, {
+      latestDecision: {
+        decision: 'WAIVE',
+        actor: 'Release Manager',
+        rationale: 'Canary only.',
+        stateFingerprint: computeStateFingerprint({}),
+      },
+    });
+    assert.equal(waived.decisionStale, false);
+    assert.equal(waived.gates[4].score, 13 - OWNER_WORKLOAD_LIMITS.penalty);
+  });
+
+  it('keeps other issue keys out of Jira comments and Confluence briefs', () => {
+    const report = evaluate(liveGraph(Array(6).fill('new')));
+    assert.match(report.gates[4].summary, /PAY-201/);
+    const shared = buildConfluenceBriefHtml(report) + JSON.stringify(buildJiraCommentAdf(report));
+    assert.ok(shared.includes('6 other open assigned item'));
+    assert.ok(!shared.includes('PAY-201'));
   });
 });
 

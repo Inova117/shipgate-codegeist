@@ -1,5 +1,5 @@
 /**
- * Forge Key-Value Storage (@forge/kvs) Layer (v3.1 — Bar Raiser Hardened)
+ * Forge Key-Value Storage (@forge/kvs) Layer
  *
  * Uses per-entry append-only KVS keys for the Decision Ledger (no read-modify-write race,
  * no 40-item truncation), separates human-confirmed decisions (`decision-latest:`) from
@@ -23,6 +23,8 @@ export async function saveSnapshot(issueKey, report) {
       projectKey: report.projectKey,
       score: report.score,
       verdict: report.verdict,
+      baseScore: report.baseScore,
+      baseVerdict: report.baseVerdict,
       stateFingerprint: report.stateFingerprint,
       lastTransition: report.lastTransition || null,
       evaluatedAt: report.evaluatedAt,

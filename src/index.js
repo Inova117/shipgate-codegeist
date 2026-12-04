@@ -1,5 +1,5 @@
 /**
- * ShipGate Forge Entrypoint (v3 — Bar Raiser Hardened)
+ * ShipGate Forge Entrypoint
  *
  * Exports:
  * - uiHandler: Forge Resolver for UI Kit Issue Panel & Project Control Tower
