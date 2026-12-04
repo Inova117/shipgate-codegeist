@@ -66,7 +66,7 @@ The audited issue and done items are never counted. The trigger cannot query Tea
 ### Option B — Via Forge CLI (From Source)
 ```bash
 npm install
-npm test          # 34 unit & governance tests
+npm test          # 36 unit & governance tests
 forge lint        # 0 errors, 0 warnings
 forge deploy --non-interactive -e production
 forge install --non-interactive --site <your-site>.atlassian.net --product jira -e production
