@@ -3,7 +3,7 @@
 **Codegeist 2026 Submission · Category: Apps for Software Teams**  
 **Bonus Targets:** Best Agents (`rovo:agent` + reusable `rovo:skill` & `action`) · Best App with Atlassian MCP (`rovo:mcp` + open-source `SKILL.md`) · Best Teamwork Graph Integration (`requestTeamworkGraph`)  
 **Architecture:** **Runs on Atlassian** (Forge `nodejs24.x`, no external egress, `@forge/react` UI Kit, `@forge/kvs` append-only decision ledger)  
-**Demo Video (4:13):** [Watch ShipGate Live Demo on YouTube](https://youtu.be/JOH_kBqhLEc)
+**Demo Video (4:39):** [Watch ShipGate Live Demo on YouTube](https://youtu.be/UwwCxvndpac)
 
 ---
 
